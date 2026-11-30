@@ -141,3 +141,51 @@ async def test_lifecycle_delay_and_disable(sessions, bridge_client):
     bot2 = await bridge_client(f"ws://127.0.0.1:{s2.listen_port}/")
     await asyncio.sleep(0.2)
     assert bot2.of_type("meta_event", "lifecycle") == []
+
+
+async def test_delayed_answer_cut_short_by_shutdown_keeps_the_action(bridge_server):
+    """A send whose delayed answer outlives the run is still recorded (and graded as a reply)."""
+    from onebot_stub.report import HIT, analyze
+
+    async def answer(bridge, frame):
+        if frame.get("post_type") == "message":
+            await bridge.send("send_group_msg", {"group_id": frame["group_id"], "message": "收到"}, echo="late")
+
+    bridge = await bridge_server(token=None, responder=answer)
+    scenario = parse_scenario(
+        base_scenario(
+            faults=[{"match": {"action": "send_group_msg"}, "do": {"delay": "60s"}}],  # 0.6 s real at 0.01
+            events=[{"id": "ask", "kind": "group_message", "text": "在吗", "should_reply": True, "at": "0s"}],
+        )
+    )
+    target = parse_target({"name": "rev", "role": "reverse", "url": bridge.url, "reconnect": {"initial": "20ms"}})
+    runner = ReplayRunner(scenario, [target], time_scale=0.01, wait_ready=5, linger=0.2)  # linger < delay
+    recs = (await runner.run())["rev"]
+
+    actions = [r for r in recs if r["type"] == "action" and r["action"] == "send_group_msg"]
+    assert len(actions) == 1
+    act = actions[0]
+    assert act["deferred"] is True and act["sent"] is None and act["fault"]
+    assert act["response"]["status"] == "ok" and act["response"]["echo"] == "late"
+    results = [r for r in recs if r["type"] == "action_result"]
+    assert [(r["seq"], r["sent"], r["cancelled"]) for r in results] == [(act["seq"], False, True)]
+    end = [i for i, r in enumerate(recs) if r["type"] == "session_end"]
+    assert end and recs.index(results[0]) < end[0]
+    assert '"late"' not in bridge.responses  # the answer itself never went out
+
+    rep = analyze(recs)
+    assert [e.verdict for e in rep.events] == [HIT]
+    assert rep.summary()["faults_applied"] == 1
+
+
+async def test_delayed_answer_delivered_records_result(sessions, bridge_client):
+    s = await sessions(base_scenario(faults=[{"match": {"action": "get_group_info"}, "do": {"delay": "10s"}}]), fwd(),
+                       scale=0.01)
+    bot = await bridge_client(f"ws://127.0.0.1:{s.listen_port}/")
+    resp = await bot.call("get_group_info", {"group_id": GROUP}, echo="g1")
+    assert resp["status"] == "ok"
+    await wait_until(lambda: records(s, "action_result"))
+    act = records(s, "action")[0]
+    res = records(s, "action_result")[0]
+    assert act["deferred"] is True and act["latency_ms"] is None
+    assert res["seq"] == act["seq"] and res["sent"] is True and res["cancelled"] is None and res["latency_ms"] >= 90

@@ -9,7 +9,16 @@ from conftest import ALICE, BOB, GROUP, SELF_ID, base_scenario, wait_until
 from onebot_stub import cli
 from onebot_stub.config import parse_target
 from onebot_stub.recorder import read_records
-from onebot_stub.report import FALSE_REPLY, HIT, MISSED, SILENT_OK, analyze, render_markdown
+from onebot_stub.report import (
+    FALSE_REPLY,
+    HIT,
+    MISSED,
+    SILENT_OK,
+    analyze,
+    render_markdown,
+    runs_in,
+    select_run,
+)
 from onebot_stub.runner import ReplayRunner
 from onebot_stub.scenario import parse_scenario
 
@@ -193,3 +202,94 @@ async def test_cli_run_validate_and_report(tmp_path, bridge_server, capsys):
     bad = tmp_path / "bad.yaml"
     bad.write_text("events: []\n", encoding="utf-8")
     assert cli.main(["validate", str(bad)]) == 2
+
+
+def _two_run_records() -> list[dict]:
+    """Two runs appended to one file; times, rounds and message ids restart in run B."""
+
+    def run(rid: str, *, reply: bool) -> list[dict]:
+        recs = [
+            {"type": "session_start", "target": "x", "run": rid, "t": 0, "notes": "", "scenario": "s"},
+            {"type": "round_start", "target": "x", "run": rid, "t": 0, "round": 1},
+            {"type": "event", "target": "x", "run": rid, "t": 1.0, "round": 1, "id": "a", "kind": "group_message",
+             "chat": ["group", 1], "message_id": 1001, "should_reply": True, "text": "@bot hi"},
+        ]
+        if reply:
+            recs.append({"type": "action", "target": "x", "run": rid, "t": 2.0, "t_recv": 2.0, "round": 1,
+                         "action": "send_group_msg", "params": {"group_id": 1, "message": "[CQ:reply,id=1001]ok"},
+                         "fault": None})
+        return recs
+
+    return run("A", reply=True) + run("B", reply=False)
+
+
+async def test_report_keeps_runs_apart():
+    recs = _two_run_records()
+    assert runs_in(recs) == ["A", "B"]
+
+    # all runs: run A's reply to message 1001 stays in run A, it is not pinned on run B's 1001
+    rep = analyze(select_run(recs, "all"))
+    v = {(e.run, e.id): e.verdict for e in rep.events}
+    assert v == {("A", "a"): HIT, ("B", "a"): MISSED}
+    assert len({e.key for e in rep.events}) == 2
+    s = rep.summary()
+    assert (s["runs"], s["rounds"], s["hit"], s["missed"]) == (2, 2, 1, 1)
+    assert [x.event for x in rep.sends] == ["A/1:a"]
+
+    # default = latest run only, i.e. what the online report of run B said
+    latest = analyze(select_run(recs))
+    assert [(e.run, e.verdict) for e in latest.events] == [("B", MISSED)]
+    assert latest.summary()["sends"] == 0
+    assert [e.verdict for e in analyze(select_run(recs, "A")).events] == [HIT]
+
+    # recordings from before run ids existed still work
+    legacy = [{k: v for k, v in r.items() if k != "run"} for r in _two_run_records()[:4]]
+    assert select_run(legacy) == legacy and analyze(legacy).summary()["hit"] == 1
+
+
+async def test_cli_second_run_into_same_out_dir(tmp_path, bridge_server, capsys):
+    """Running twice into one --out dir: the offline report matches the online one."""
+    bridge = await bridge_server(token="tok", responder=make_responder(chatty=False))
+    scenario_file = tmp_path / "s.json"
+    scenario_file.write_text(json.dumps(SCENARIO), encoding="utf-8")
+    targets_file = tmp_path / "t.yaml"
+    targets_file.write_text(
+        f"targets:\n  - name: polite\n    role: reverse\n    url: {bridge.url}\n    token: tok\n"
+        "    reconnect: {initial: 20ms}\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    online = []
+    for _ in range(2):
+        args = cli.build_parser().parse_args(
+            ["run", "-s", str(scenario_file), "-t", str(targets_file), "-o", str(out), "--time-scale", "0.01",
+             "--wait-ready", "5s", "--linger", "300ms"]
+        )
+        assert await cli._run(args) == 0
+        online.append(json.loads((out / "report.json").read_text(encoding="utf-8"))["targets"][0]["summary"])
+    capsys.readouterr()
+
+    recs = read_records(out / "polite.jsonl")
+    runs = runs_in(recs)
+    assert len(runs) == 2 and online[0]["hit"] == online[1]["hit"] == 4
+
+    def offline(*extra: str) -> dict:
+        dest = tmp_path / f"r{len(extra)}.json"
+        rc = cli.main(["report", str(out / "polite.jsonl"), "--format", "json", "-o", str(dest), *extra])
+        assert rc == 0
+        return json.loads(dest.read_text(encoding="utf-8"))["targets"][0]
+
+    latest = offline()
+    assert "holds 2 runs" in capsys.readouterr().err
+    assert latest["summary"] == online[1]
+    assert latest["runs"] == [runs[1]]
+
+    both = offline("--run", "all")
+    s = both["summary"]
+    assert (s["runs"], s["rounds"], s["hit"], s["missed"], s["false_reply"]) == (2, 2, 8, 0, 0)
+    assert s["unattributed_sends"] == 0
+    assert all(x["event"].split("/")[0] == x["run"] for x in both["sends"])
+    keys = [f"{e['run']}/{e['round']}:{e['id']}" for e in both["events"]]
+    assert len(keys) == len(set(keys)) == 18
+
+    assert cli.main(["report", str(out / "polite.jsonl"), "--run", "nope"]) == 2

@@ -28,6 +28,7 @@ class SendRecord:
     method: str | None = None  # "reply" | "window"
     ambiguous: bool = False
     fault: str | None = None
+    run: str | None = None
 
 
 @dataclass
@@ -44,10 +45,12 @@ class EventResult:
     first_reply_ms: float | None = None
     verdict: str = UNLABELED
     ambiguous: bool = False
+    run: str | None = None
 
     @property
     def key(self) -> str:
-        return f"{self.round}:{self.id}"
+        base = f"{self.round}:{self.id}"
+        return f"{self.run}/{base}" if self.run else base
 
 
 @dataclass
@@ -55,6 +58,7 @@ class TargetReport:
     target: str
     notes: str = ""
     scenario: str = ""
+    runs: list[str] = field(default_factory=list)
     rounds: int = 0
     events: list[EventResult] = field(default_factory=list)
     dropped: list[dict] = field(default_factory=list)
@@ -72,6 +76,7 @@ class TargetReport:
         silent = counts[SILENT_OK] + counts[FALSE_REPLY]
         latencies = sorted(e.first_reply_ms for e in self.events if e.first_reply_ms is not None)
         return {
+            "runs": len(self.runs) or 1,
             "rounds": self.rounds,
             "events_injected": len(self.events),
             "events_dropped": len(self.dropped),
@@ -102,6 +107,7 @@ class TargetReport:
             "target": self.target,
             "notes": self.notes,
             "scenario": self.scenario,
+            "runs": self.runs,
             "summary": self.summary(),
             "events": [asdict(e) for e in self.events],
             "dropped": self.dropped,
@@ -127,6 +133,32 @@ def _chat(value: Any) -> tuple[str, int] | None:
     return None
 
 
+def runs_in(records: list[dict]) -> list[str]:
+    """Run ids found in a recording, in order of first appearance (old files: none)."""
+    seen: dict[str, None] = {}
+    for r in records:
+        run = r.get("run")
+        if run:
+            seen.setdefault(str(run), None)
+    return list(seen)
+
+
+def select_run(records: list[dict], run: str | None = "latest") -> list[dict]:
+    """Pick one run out of an appended recording.
+
+    ``"latest"`` (default) = the last run in the file, i.e. what ``run`` reported
+    online; ``"all"`` = every run (kept apart by run id inside :func:`analyze`);
+    anything else = that run id (:class:`KeyError` if absent).
+    """
+    runs = runs_in(records)
+    if run in (None, "all") or not runs:
+        return records
+    wanted = runs[-1] if run == "latest" else run
+    if wanted not in runs:
+        raise KeyError(f"run {wanted!r} not in recording (runs: {', '.join(runs)})")
+    return [r for r in records if r.get("run") == wanted]
+
+
 def analyze(records: list[dict], *, window: float = 120.0) -> TargetReport:
     """Attribute every ``send_*`` to an injected event and grade the events.
 
@@ -134,18 +166,24 @@ def analyze(records: list[dict], *, window: float = 120.0) -> TargetReport:
     the latest event in the same chat within ``window`` real seconds before the send.
     When more than one event in the window carries a different label the send is
     flagged ``ambiguous`` (needs a human look).
+
+    Records of different runs (``run`` id; one file may hold several, see
+    :func:`select_run`) never mix: times, rounds and message ids restart with every
+    run, so events, message-id lookups and windows are all scoped to the run.
     """
     target = next((r.get("target") for r in records if r.get("target")), "?")
     report = TargetReport(target=target)
-    rounds: set[int] = set()
+    report.runs = runs_in(records)
+    rounds: set[tuple[str | None, int]] = set()
     send_segments: list[list[dict]] = []
     for r in records:
         rtype = r.get("type")
+        run = r.get("run") or None
         if rtype == "session_start":
             report.notes = r.get("notes") or ""
             report.scenario = r.get("scenario") or ""
         elif rtype == "round_start":
-            rounds.add(int(r.get("round", 0)))
+            rounds.add((run, int(r.get("round", 0))))
         elif rtype == "event":
             report.events.append(
                 EventResult(
@@ -157,10 +195,13 @@ def analyze(records: list[dict], *, window: float = 120.0) -> TargetReport:
                     t=float(r.get("t", 0.0)),
                     text=r.get("text"),
                     message_id=r.get("message_id"),
+                    run=run,
                 )
             )
         elif rtype == "event_dropped":
-            report.dropped.append({k: r.get(k) for k in ("round", "id", "kind", "reason", "should_reply", "t")})
+            report.dropped.append(
+                {k: r.get(k) for k in ("run", "round", "id", "kind", "reason", "should_reply", "t")}
+            )
         elif rtype == "action":
             action = str(r.get("action"))
             report.action_counts[action] = report.action_counts.get(action, 0) + 1
@@ -177,6 +218,7 @@ def analyze(records: list[dict], *, window: float = 120.0) -> TargetReport:
                         chat=protocol.chat_of_send(action, params),
                         text=protocol.plain_text(segments),
                         fault=r.get("fault"),
+                        run=run,
                     )
                 )
                 send_segments.append(segments)
@@ -190,20 +232,21 @@ def analyze(records: list[dict], *, window: float = 120.0) -> TargetReport:
             report.auth_failed += 1
     report.rounds = len(rounds)
 
-    by_message_id = {e.message_id: e for e in report.events if e.message_id is not None}
+    by_message_id = {(e.run, e.message_id): e for e in report.events if e.message_id is not None}
     by_key = {e.key: e for e in report.events}
     for send, segments in zip(report.sends, send_segments):
         chosen: EventResult | None = None
         for mid in protocol.reply_ids(segments):
-            if mid in by_message_id:
-                chosen = by_message_id[mid]
+            if (send.run, mid) in by_message_id:
+                chosen = by_message_id[(send.run, mid)]
                 send.method = "reply"
                 break
         if chosen is None and send.chat is not None:
             candidates = [
                 e
                 for e in report.events
-                if e.chat == send.chat and e.kind not in NOT_ATTRIBUTABLE and e.t <= send.t and send.t - e.t <= window
+                if e.run == send.run and e.chat == send.chat and e.kind not in NOT_ATTRIBUTABLE
+                and e.t <= send.t and send.t - e.t <= window
             ]
             if candidates:
                 chosen = max(candidates, key=lambda e: e.t)
@@ -243,6 +286,7 @@ def _fmt_ms(value: float | None) -> str:
 
 SUMMARY_ROWS = [
     ("说明 / 群策略", lambda r, s: (r.notes or "—").replace("|", "/").replace("\n", " ")),
+    ("运行次数", lambda r, s: str(s["runs"])),
     ("轮数", lambda r, s: str(s["rounds"])),
     ("注入事件", lambda r, s: str(s["events_injected"])),
     ("未送达事件（断连等）", lambda r, s: str(s["events_dropped"])),
@@ -331,12 +375,14 @@ def render_markdown(reports: list[TargetReport], *, window: float = 120.0) -> st
             lines.append(f"| {eid} | {m.kind} | {expect} | {text} | " + " | ".join(cells) + " |")
         lines.append("")
 
-    mistakes = [(r.target, e) for r in reports for e in r.events if e.verdict in (MISSED, FALSE_REPLY)]
+    mistakes = [(r, e) for r in reports for e in r.events if e.verdict in (MISSED, FALSE_REPLY)]
     if mistakes:
         lines.append("## 判错明细")
         lines.append("")
-        for target, e in mistakes:
-            lines.append(f"- `{target}` 第 {e.round} 轮 `{e.id}`：{_VERDICT_ZH[e.verdict]}（{(e.text or e.kind)[:60]}）")
+        for r, e in mistakes:
+            target = r.target
+            where = f"运行 {e.run} " if e.run and len(r.runs) > 1 else ""
+            lines.append(f"- `{target}` {where}第 {e.round} 轮 `{e.id}`：{_VERDICT_ZH[e.verdict]}（{(e.text or e.kind)[:60]}）")
         lines.append("")
     unattributed = [(r.target, s) for r in reports for s in r.sends if s.event is None]
     if unattributed:

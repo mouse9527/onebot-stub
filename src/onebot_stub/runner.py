@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .config import TargetConfig
 from .faults import TimedFault
-from .recorder import Recorder
+from .recorder import Recorder, new_run_id
 from .scenario import Scenario
 from .session import TargetSession
 from .util import Clock
@@ -35,6 +35,7 @@ class ReplayRunner:
         self.targets = targets
         self.out_dir = Path(out_dir) if out_dir is not None else None
         self.clock = Clock(time_scale)
+        self.run_id = new_run_id()
         self.repeat = repeat
         self.wait_ready_s = wait_ready
         self.linger = linger
@@ -47,7 +48,9 @@ class ReplayRunner:
     async def start(self) -> None:
         self.clock.start()
         for target in self.targets:
-            recorder = Recorder(self.recording_path(target.name), target=target.name, wall=self.clock.wall)
+            recorder = Recorder(
+                self.recording_path(target.name), target=target.name, wall=self.clock.wall, run=self.run_id
+            )
             session = TargetSession(target, self.scenario, self.clock, recorder)
             self.recorders[target.name] = recorder
             self.sessions[target.name] = session

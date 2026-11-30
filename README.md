@@ -32,15 +32,21 @@ onebot-stub run \
 # 事后重算报告（可换归属窗口）
 onebot-stub report recordings/hermes.jsonl recordings/openclaw.jsonl recordings/dsh.jsonl --window 90s
 onebot-stub report recordings/*.jsonl --format json -o report.json
+onebot-stub report recordings/hermes.jsonl --run all            # 文件里的全部运行（默认只取最近一次）
+onebot-stub report recordings/hermes.jsonl --run 20261203T050000Z-1a2b3c
 ```
 
 `run` 结束后在 `--out` 目录下留下：
 
 | 文件 | 内容 |
 |---|---|
-| `<target>.jsonl` | 该目标的完整录制：`session_start`、`connect` / `disconnect` / `connect_failed` / `auth_failed`、每个注入的 `event`（或 `event_dropped` 及原因）、每个收到的 `action`（参数、echo、回执、回执延迟、触发的故障）、`fault`、`round_start` / `round_end` |
+| `<target>.jsonl` | 该目标的完整录制：`session_start`、`connect` / `disconnect` / `connect_failed` / `auth_failed`、每个注入的 `event`（或 `event_dropped` 及原因）、每个收到的 `action`（`seq`、参数、echo、回执、回执延迟、触发的故障）、延迟回执的 `action_result`、`fault`、`round_start` / `round_end` |
 | `report.md` | 对照报告：指标表（命中、应开口却沉默、应沉默却开口、准确率、首次回复延迟 p50 / p90 / max、未归属 / 待人工、断连次数…）、逐条事件表、判错明细 |
 | `report.json` | 同上的结构化版本 |
+
+**多次运行写同一个目录**：录制文件按追加打开（Pod 重启不丢历史），每条记录带本次运行的 `run` id（如 `20261203T050000Z-1a2b3c`）。每次运行的时间、轮次、`message_id` 都从头开始，所以报告严格按 `run` 隔离：事件、reply 段的 `message_id` 查找、归属窗口都只在同一次运行内匹配。`report` 默认只取文件里**最近一次**运行（与 `run` 结束时打印的报告一致，文件里有多次运行时在 stderr 提示）；`--run all` 把各次运行当作更多轮次合并统计，`--run <id>` 取指定一次。`report.md` / `report.json` 每次运行覆盖，只含本次。
+
+**延迟回执**（`do: {delay: …}`）：action 在**收到时**就写入 `action`（`deferred: true`、`sent: null`，回执内容已定），实际发出与否另写一条同 `seq` 的 `action_result`（`sent`、`latency_ms`；运行结束 / 被取消时 `cancelled: true`）。因此延迟比 `--linger` 长、回执还没发出就退出时，这条 action 仍在录制里，报告照常计为开口。
 
 ### 时间
 

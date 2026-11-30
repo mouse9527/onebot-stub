@@ -224,12 +224,20 @@ class TargetSession:
         return resp
 
     def _record_action(
-        self, *, link: Link | None, t_recv: float, frame: dict, resp: dict | None, decision: FaultDecision | None,
-        sent: bool,
+        self, *, seq: int, link: Link | None, t_recv: float, frame: dict, resp: dict | None,
+        decision: FaultDecision | None, sent: bool | None,
     ) -> None:
+        """One ``action`` record per received action.
+
+        ``sent=None`` means the answer is deferred (``delay`` fault): the action is
+        recorded on receipt so a cancelled / interrupted delay can never lose it, and
+        the delivery outcome follows as an ``action_result`` record with the same ``seq``.
+        """
         data = resp.get("data") if isinstance(resp, dict) else None
+        deferred = sent is None
         self.record(
             "action",
+            seq=seq,
             t_recv=round(t_recv, 4),
             round=self.round,
             link=link.id if link else None,
@@ -239,9 +247,21 @@ class TargetSession:
             echo=frame.get("echo"),
             response=clip_frame(resp),
             message_id=data.get("message_id") if isinstance(data, dict) else None,
-            latency_ms=round((self.clock.now() - t_recv) * 1000, 1) if resp is not None else None,
+            latency_ms=round((self.clock.now() - t_recv) * 1000, 1) if resp is not None and not deferred else None,
             fault=decision.label if decision else None,
             sent=sent,
+            deferred=deferred or None,
+        )
+
+    def _record_result(self, *, seq: int, frame: dict, t_recv: float, sent: bool, cancelled: bool = False) -> None:
+        self.record(
+            "action_result",
+            seq=seq,
+            action=frame.get("action"),
+            echo=frame.get("echo"),
+            sent=sent,
+            cancelled=cancelled or None,
+            latency_ms=round((self.clock.now() - t_recv) * 1000, 1),
         )
 
     async def handle_text(self, link: Link, text: str) -> None:
@@ -255,13 +275,15 @@ class TargetSession:
             self.record("unexpected_frame", link=link.id, frame=clip_frame(frame))
             return
         self.actions_received += 1
+        seq = self.actions_received
         action = str(frame.get("action"))
         params = frame.get("params") or {}
         decision = self.faults.decide(action)
         await self._note_send(action, params, t_recv)
 
         if decision is not None and (decision.close or decision.drop):
-            self._record_action(link=link, t_recv=t_recv, frame=frame, resp=None, decision=decision, sent=False)
+            self._record_action(seq=seq, link=link, t_recv=t_recv, frame=frame, resp=None, decision=decision,
+                                sent=False)
             if decision.close:
                 await link.close(code=1011)
             return
@@ -271,30 +293,48 @@ class TargetSession:
             resp["echo"] = frame["echo"]
 
         if decision is not None and decision.delay > 0:
+            # record now: the delay may be cut short by stop() / shutdown
+            self._record_action(seq=seq, link=link, t_recv=t_recv, frame=frame, resp=resp, decision=decision,
+                                sent=None)
+
             async def delayed() -> None:
-                await self.clock.sleep(decision.delay)
+                try:
+                    await self.clock.sleep(decision.delay)
+                except asyncio.CancelledError:
+                    self._record_result(seq=seq, frame=frame, t_recv=t_recv, sent=False, cancelled=True)
+                    raise
                 sent = await link.send_json(resp)
-                self._record_action(link=link, t_recv=t_recv, frame=frame, resp=resp, decision=decision, sent=sent)
+                self._record_result(seq=seq, frame=frame, t_recv=t_recv, sent=sent)
 
             self._spawn(delayed(), f"delayed-{self.target.name}")
             return
         sent = await link.send_json(resp)
-        self._record_action(link=link, t_recv=t_recv, frame=frame, resp=resp, decision=decision, sent=sent)
+        self._record_action(seq=seq, link=link, t_recv=t_recv, frame=frame, resp=resp, decision=decision, sent=sent)
 
     async def handle_http(self, action: str, params: dict) -> dict | None:
         """HTTP API call (``POST /{action}``). ``None`` means: no answer (drop / close faults)."""
         t_recv = self.clock.now()
         frame = {"action": action, "params": params}
         self.actions_received += 1
+        seq = self.actions_received
         decision = self.faults.decide(action)
         await self._note_send(action, params, t_recv)
         if decision is not None and (decision.close or decision.drop):
-            self._record_action(link=None, t_recv=t_recv, frame=frame, resp=None, decision=decision, sent=False)
+            self._record_action(seq=seq, link=None, t_recv=t_recv, frame=frame, resp=None, decision=decision,
+                                sent=False)
             return None
         resp = self._respond(action, params, decision)
         if decision is not None and decision.delay > 0:
-            await self.clock.sleep(decision.delay)
-        self._record_action(link=None, t_recv=t_recv, frame=frame, resp=resp, decision=decision, sent=True)
+            self._record_action(seq=seq, link=None, t_recv=t_recv, frame=frame, resp=resp, decision=decision,
+                                sent=None)
+            try:
+                await self.clock.sleep(decision.delay)
+            except asyncio.CancelledError:
+                self._record_result(seq=seq, frame=frame, t_recv=t_recv, sent=False, cancelled=True)
+                raise
+            self._record_result(seq=seq, frame=frame, t_recv=t_recv, sent=True)
+            return resp
+        self._record_action(seq=seq, link=None, t_recv=t_recv, frame=frame, resp=resp, decision=decision, sent=True)
         return resp
 
     # ------------------------------------------------------------------ events

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .config import ConfigError, load_targets
 from .recorder import read_records
-from .report import analyze, render_json, render_markdown
+from .report import analyze, render_json, render_markdown, runs_in, select_run
 from .runner import ReplayRunner
 from .scenario import ScenarioError, load_scenario
 from .transport import ControlServer
@@ -53,6 +53,10 @@ def build_parser() -> argparse.ArgumentParser:
     rep.add_argument("recordings", nargs="+", help="<target>.jsonl files")
     rep.add_argument("--format", choices=("md", "json"), default="md")
     rep.add_argument("--window", type=_duration_arg, default=120.0)
+    rep.add_argument(
+        "--run", default="latest",
+        help="recordings append across runs: latest (default, = what `run` printed) | all | <run id>",
+    )
     rep.add_argument("--output", "-o", default=None, help="write to file instead of stdout")
 
     val = sub.add_parser("validate", help="check a scenario (and optionally a targets file)")
@@ -132,7 +136,19 @@ def main(argv: list[str] | None = None) -> int:
                 print("targets: " + ", ".join(f"{t.name} ({t.role})" for t in targets))
             return 0
         if args.command == "report":
-            reports = [analyze(read_records(p), window=args.window) for p in args.recordings]
+            reports = []
+            for path in args.recordings:
+                records = read_records(path)
+                runs = runs_in(records)
+                if len(runs) > 1 and args.run == "latest":
+                    print(f"note: {path} holds {len(runs)} runs ({', '.join(runs)}); reporting the latest "
+                          "(use --run all or --run <id>)", file=sys.stderr)
+                try:
+                    selected = select_run(records, args.run)
+                except KeyError as exc:
+                    print(f"error: {path}: {exc.args[0]}", file=sys.stderr)
+                    return 2
+                reports.append(analyze(selected, window=args.window))
             if args.format == "json":
                 text = json.dumps(render_json(reports), ensure_ascii=False, indent=2, default=str)
             else:
