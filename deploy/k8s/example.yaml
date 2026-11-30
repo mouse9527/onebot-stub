@@ -1,0 +1,107 @@
+# 示例清单 —— 仅供 PoC 部署参考，本仓库不 apply。
+# 部署由 PoC 子任务在 mouse9527/k8s 里另提 PR（命名空间 ai-poc），镜像按 digest 固定。
+#
+# 前置：
+#   1. ghcr 私有镜像的拉取凭据：kubectl -n ai-poc create secret docker-registry ghcr-pull ...（由运维建）
+#   2. 三个桥的 token：Secret onebot-stub-tokens（HERMES_ONEBOT_TOKEN / OPENCLAW_ONEBOT_TOKEN / DSH_ONEBOT_TOKEN），
+#      与各运行时桥配置里的 token 相同。
+#   3. 把 <DIGEST> 换成 CI「Report digest」步骤输出的 sha256。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: onebot-stub-config
+  namespace: ai-poc
+data:
+  targets.yaml: |
+    targets:
+      - name: hermes
+        role: reverse
+        url: ws://hermes-poc:8643/onebot/ws
+        token_env: HERMES_ONEBOT_TOKEN
+        http_listen: 0.0.0.0:3000
+        notes: rays1d 适配器
+      - name: openclaw
+        role: forward
+        listen: 0.0.0.0:3001
+        token_env: OPENCLAW_ONEBOT_TOKEN
+        notes: LSTM-Kirigaya/openclaw-onebot
+      - name: dsh
+        role: reverse
+        url: ws://dsh-poc:6700/
+        token_env: DSH_ONEBOT_TOKEN
+        notes: dsh 最小 OneBot 适配器
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: onebot-stub
+  namespace: ai-poc
+  labels: {app: onebot-stub}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: onebot-stub}
+  template:
+    metadata:
+      labels: {app: onebot-stub}
+    spec:
+      imagePullSecrets:
+        - name: ghcr-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: stub
+          image: ghcr.io/mouse9527/onebot-stub@sha256:<DIGEST>
+          args:
+            - run
+            - --scenario=/app/scenarios/stability.yaml
+            - --targets=/config/targets.yaml
+            - --out=/recordings
+            - --repeat=0            # 循环回放，长跑观察稳定性；结束时（SIGTERM）写报告
+            - --wait-ready=10m
+            - --linger=60s
+            - --control=0.0.0.0:8080
+          envFrom:
+            - secretRef: {name: onebot-stub-tokens}
+          ports:
+            - {name: control, containerPort: 8080}
+            - {name: http-api, containerPort: 3000}
+            - {name: forward-ws, containerPort: 3001}
+          readinessProbe:
+            httpGet: {path: /healthz, port: control}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /healthz, port: control}
+            periodSeconds: 30
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: config, mountPath: /config, readOnly: true}
+            - {name: recordings, mountPath: /recordings}
+      volumes:
+        - name: config
+          configMap: {name: onebot-stub-config}
+        - name: recordings
+          emptyDir: {}            # 录制导出后保存；需要跨 Pod 保留时换成 PoC 本地卷
+      terminationGracePeriodSeconds: 30
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: onebot-stub
+  namespace: ai-poc
+spec:
+  selector: {app: onebot-stub}
+  ports:
+    - {name: control, port: 8080, targetPort: control}       # /images/* 占位图、/healthz
+    - {name: http-api, port: 3000, targetPort: http-api}     # Hermes cron 投递（ONEBOT_HTTP_URL）
+    - {name: forward-ws, port: 3001, targetPort: forward-ws} # OpenClaw 正向 WS
