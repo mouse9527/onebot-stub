@@ -76,11 +76,13 @@ sys.exit(0 if ok else 1)
 EOF
 then :; else status=1; fi
 
+# Files are owned by the container user (uid 10001, private modes): read them through sudo.
+layout() { (cd "$DATA" && sudo find . -maxdepth 3 | sort | head -80) || true; }
 echo "=== DSH_HOME layout after two runs ==="
-(cd "$DATA" && find . -maxdepth 3 | sort | head -80)
+layout
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-  { echo '### DSH_HOME layout'; echo '```'; (cd "$DATA" && find . -maxdepth 3 | sort | head -80); echo '```';
-    echo '### generated.patch.yml'; echo '```json'; cat "$DATA/bridge/generated.patch.yml"; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+  { echo '### DSH_HOME layout'; echo '```'; layout; echo '```';
+    echo '### generated.patch.yml'; echo '```json'; sudo cat "$DATA/bridge/generated.patch.yml" || true; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
 fi
 for f in "$WORK"/bridge-*.log "$WORK"/fake-llm.log; do echo "=== $f"; tail -n 200 "$f"; done
 exit $status
