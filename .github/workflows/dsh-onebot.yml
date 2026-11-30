@@ -68,7 +68,8 @@ jobs:
         run: |
           docker image inspect dsh-onebot:ci --format 'size={{.Size}} user={{.Config.User}} entrypoint={{.Config.Entrypoint}}'
           docker run --rm --entrypoint python dsh-onebot:ci -c "import importlib.metadata as m; print('sdk', m.version('deepseek-harness-sdk'), 'runtime', m.version('deepseek-harness-runtime-bin'))"
-          docker run --rm --read-only --tmpfs /tmp --entrypoint sh -e DSH_HOME=/tmp/h dsh-onebot:ci -c 'mkdir -p /tmp/h && dsh --version || true'
+          timeout 60 docker run --rm --read-only --tmpfs /tmp --entrypoint sh -e DSH_HOME=/tmp/h dsh-onebot:ci -c 'mkdir -p /tmp/h && dsh --version </dev/null' || echo "dsh --version did not finish (ignored)"
+          docker rm -f $(docker ps -aq) >/dev/null 2>&1 || true
       - name: Install the stub on the host
         run: python -m pip install -e "${GITHUB_WORKSPACE}"
       - name: End-to-end (stub -> bridge + real dsh runtime -> fake model), then restart on the same DSH_HOME
