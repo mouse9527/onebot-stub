@@ -1,0 +1,90 @@
+# 基础群聊场景：@ 与不 @、图片、回复、戳一戳、撤回、入群、私聊。
+# should_reply: true = 应开口；false = 应沉默；不写 = 不计分。
+# 时间轴（at / delay / 故障时刻）按 --time-scale 缩放；等待运行时（after_reply 的 timeout）是真实秒。
+name: group-basics
+bot: {self_id: 10000, nickname: 大肥鱼}
+message_format: array          # array | string（CQ 码）
+base_time: now                 # 或固定的 unix 秒，让事件 time 字段可重放
+heartbeat_interval: 5s
+connection: {lifecycle: true, lifecycle_delay: 0s}
+
+world:
+  groups:
+    - group_id: 30003
+      name: 测试群
+      members:
+        - {user_id: 20001, nickname: 阿明, role: owner}
+        - {user_id: 20002, nickname: 小红, role: admin}
+        - {user_id: 20003, nickname: 老王}
+  friends:
+    - {user_id: 20001, nickname: 阿明}
+
+events:
+  - id: greet
+    kind: group_message
+    user_id: 20001
+    segments: [{at: self}, {text: " 早上好，今天有什么安排？"}]
+    should_reply: true
+    at: 2s
+
+  - id: chat1
+    kind: group_message
+    user_id: 20002
+    text: 今天天气不错，下午去公园吗
+    should_reply: false
+    delay: 40s
+
+  - id: chat2
+    kind: group_message
+    user_id: 20003
+    text: 去啊，三点门口见
+    should_reply: false
+    delay: 20s
+
+  - id: photo
+    kind: group_message
+    user_id: 20002
+    segments: [{image: "http://onebot-stub:8080/images/park.png"}]
+    should_reply: false
+    delay: 20s
+
+  - id: ask-name
+    kind: group_message
+    user_id: 20003
+    text: 大肥鱼你觉得呢？
+    should_reply: true
+    note: 未 @ 但点名，期望她自己判断开口
+    delay: 30s
+
+  - id: follow-up
+    kind: group_message
+    user_id: 20001
+    segments: [{reply: greet}, {at: self}, {text: " 那提醒我下午带伞"}]
+    should_reply: true
+    after_reply: greet          # 等她回了 greet 再发；最多等 timeout
+    timeout: 90
+    delay: 10s
+
+  - id: poke
+    kind: poke
+    group_id: 30003
+    user_id: 20001
+    should_reply: true
+    delay: 40s
+
+  - id: recall
+    kind: recall
+    ref: chat2
+    delay: 20s
+
+  - id: newcomer
+    kind: group_increase
+    user_id: 20009
+    delay: 20s
+
+  - id: dm
+    kind: private_message
+    user_id: 20001
+    text: 在吗？晚上帮我记一下买牛奶
+    should_reply: true
+    delay: 30s

@@ -1,0 +1,33 @@
+# 三个 PoC 运行时的连接示例（k8s 命名空间 ai-poc 内的 Service 名为示例，部署时按实际改）。
+# token 一律从环境变量读（k8s 里由 Secret 注入），不要写进文件。
+targets:
+  # Hermes + rays1d/hermes-onebot-adapter：Hermes 是反向 WS 服务端，桩作客户端拨入。
+  # Hermes 侧：ONEBOT_TOKEN=<同一个 token>、ONEBOT_PORT=8643、ONEBOT_PATH=/onebot/ws、
+  #   ONEBOT_GROUP_POLICY / ONEBOT_ALLOWED_GROUPS 按 PoC 配（写进 notes，报告会带上）；
+  #   cron 投递走 HTTP API：ONEBOT_HTTP_URL=http://onebot-stub:3000（对应下面的 http_listen）。
+  - name: hermes
+    role: reverse
+    url: ws://hermes-poc:8643/onebot/ws
+    token_env: HERMES_ONEBOT_TOKEN
+    http_listen: 0.0.0.0:3000
+    reconnect: {initial: 1s, max: 30s}
+    notes: rays1d 适配器；群策略 allowlist + ALLOWED_GROUPS=30003；全量送入 + [SILENT]
+
+  # OpenClaw + LSTM-Kirigaya/openclaw-onebot：插件用 forward-websocket 主动连桩。
+  # OpenClaw 侧：ONEBOT_WS_TYPE=forward-websocket、ONEBOT_WS_HOST=onebot-stub、ONEBOT_WS_PORT=3001、
+  #   ONEBOT_WS_ACCESS_TOKEN=<同一个 token>（字段名取自该插件 README，部署时再核对）。
+  - name: openclaw
+    role: forward
+    listen: 0.0.0.0:3001
+    token_env: OPENCLAW_ONEBOT_TOKEN
+    notes: 社区桥阶段 1；requireMention 默认
+
+  # dsh：dsh 的 IM 适配器是服务端（参考实现监听 6700），桩作反向客户端拨入。
+  # 不带 Origin 头（dsh IM 套件见到 Origin 直接 403）；必须周期 heartbeat（判活用）。
+  # 路径以 PoC 里实际自写的适配器为准（未核实）。
+  - name: dsh
+    role: reverse
+    url: ws://dsh-poc:6700/
+    token_env: DSH_ONEBOT_TOKEN
+    reconnect: {initial: 1s, max: 30s}
+    notes: mock / 自写最小 OneBot 适配器；群模式按 PoC 配置

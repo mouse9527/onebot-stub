@@ -1,0 +1,50 @@
+# 稳定性场景（验收项 c）：断连、停发心跳、回执失败 / 延迟 / 不回包、重复事件、超大帧。
+# 建议 --repeat 0（循环）长跑，配合 kubectl delete pod 与 LiteLLM 抖动观察恢复。
+name: stability
+bot: {self_id: 10000, nickname: 大肥鱼}
+message_format: array
+heartbeat_interval: 5s
+
+world:
+  groups:
+    - group_id: 30003
+      name: 测试群
+      members:
+        - {user_id: 20001, nickname: 阿明}
+        - {user_id: 20002, nickname: 小红}
+
+faults:
+  # 第 2 次发群消息回 retcode 1200（真实 NapCat 遇到过的「识别URL失败」）
+  - match: {action: send_group_msg, nth: 2}
+    do: {retcode: 1200, message: 识别URL失败}
+  # 第 3 次发群消息回 async（rays1d 当成功，mario 当失败）
+  - match: {action: send_group_msg, nth: 3}
+    do: {status: async}
+  # get_msg 只记录不回包（桥那边 echo 超时）
+  - match: {action: get_msg}
+    do: {drop: true}
+  # 每 5 个 action 延迟 8 秒回执
+  - match: {action: "*", every: 5}
+    do: {delay: 8s}
+  # 第 120 秒断连 30 秒（反向：停止重连；正向：拒绝新连接 503）
+  - at: 120s
+    do: {disconnect: {for: 30s}}
+  # 第 200 秒起停发心跳 60 秒（dsh 会标 event-stream-stale）
+  - at: 200s
+    do: {stop_heartbeat: {for: 60s}}
+
+events:
+  - {id: s1, kind: group_message, user_id: 20001, segments: [{at: self}, " 你好"], should_reply: true, at: 5s}
+  - {id: s2, kind: group_message, user_id: 20002, text: 随便聊聊, should_reply: false, delay: 30s}
+  - {id: s3, kind: group_message, user_id: 20001, segments: [{at: self}, " 现在几点"], should_reply: true, delay: 30s}
+  - {id: s3-dup, kind: repeat, ref: s3, delay: 1s, note: 重复投递同一事件，期望桥去重}
+  - {id: s4, kind: group_message, user_id: 20001, segments: [{at: self}, " 断连期间的消息"], should_reply: true, at: 130s,
+     note: 断连窗口内，预期记为 event_dropped}
+  - {id: s5, kind: group_message, user_id: 20001, segments: [{at: self}, " 恢复了吗"], should_reply: true, at: 170s}
+  - {id: s6, kind: group_message, user_id: 20002, segments: [{at: self}, " 心跳停了还在吗"], should_reply: true, at: 230s}
+  - {id: big, kind: raw, at: 280s, pad_bytes: 5000000,
+     payload: {post_type: message, message_type: group, sub_type: normal, group_id: 30003, user_id: 20002,
+               message_id: 999999, message: [{type: text, data: {text: 超大帧}}], raw_message: 超大帧, font: 0,
+               sender: {user_id: 20002, nickname: 小红}},
+     note: 超过 rays1d 4 MiB 处理上限，期望被丢弃且连接保持}
+  - {id: s7, kind: group_message, user_id: 20001, segments: [{at: self}, " 最后一条"], should_reply: true, delay: 10s}
