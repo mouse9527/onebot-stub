@@ -174,6 +174,7 @@ async def test_bridge_timeout_then_next_message_on_same_session(runtime, backend
     bridge = Bridge(backend.settings, backend)
     server = TestServer(bridge.server.app(), host="127.0.0.1")
     await server.start_server()
+    client = None
     try:
         client = await onebot(server)
         await asyncio.wait_for(client.got_action.wait(), 3)
@@ -188,4 +189,6 @@ async def test_bridge_timeout_then_next_message_on_same_session(runtime, backend
         assert len(runtime.harnesses) == 2
     finally:
         await bridge.drain_tasks()
+        if client is not None:  # disconnect first, or the server's graceful shutdown waits on the open WS
+            await client.close()
         await server.close()
