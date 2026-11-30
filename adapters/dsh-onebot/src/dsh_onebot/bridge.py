@@ -2,7 +2,9 @@
 
 Phase 1 policy:
 - private messages and group messages that @ the bot each start one dsh turn on a per-chat
-  Session (`qq-private-<user>` / `qq-group-<group>`), serialized per Session;
+  Session (`qq-private-<user>` / `qq-group-<group>`), serialized per Session (a turn that exceeds
+  ``DSH_RUN_TIMEOUT`` is dropped without a reply, and the backend returns only after that run has
+  really stopped, so the next turn never overlaps it);
 - un-@ group messages never wake the model: with ``context`` they are buffered and handed to
   the next addressed turn of that group as background, with ``ignore`` they are dropped;
 - a poke aimed at the bot counts as being addressed;
@@ -167,7 +169,8 @@ class Bridge:
             try:
                 outcome = await self.backend.run(chat.session_id, prompt)
             except asyncio.TimeoutError:
-                log.error("%s: dsh run timed out after %.0fs", chat.session_id, self.settings.run_timeout)
+                log.error("%s: dsh run timed out after %.0fs and was aborted; no reply",
+                          chat.session_id, self.settings.run_timeout)
                 return
             except Exception:
                 log.exception("%s: dsh run failed", chat.session_id)

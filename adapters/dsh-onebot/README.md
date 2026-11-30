@@ -42,7 +42,7 @@ NapCat / onebot-stub ──反向 WS──▶ dsh-onebot（OneBot 服务端，:6
 | `DSH_DISABLED_ROWS` | 见下 | 要关掉的 Cordis 行，逗号分隔；设为空串表示一个都不关 |
 | `DSH_PERSONA_FILE` | — | 人设文件，内容写进 `system-prompt.personaPrefix`（进程启动时读一次） |
 | `DSH_PATCHES` | — | 额外的 patch 文件，逗号分隔，排在生成的 patch 之后 |
-| `DSH_RUN_TIMEOUT` | `300` | 单轮超时（秒） |
+| `DSH_RUN_TIMEOUT` | `300` | 单轮超时（秒）。超时的轮次不回复；SDK 没有单会话中断，所以桥会重启 dsh 运行时来终止它，确认旧调用结束后才处理同会话的下一条；此时其它会话进行中的轮次会在新运行时上重试一次 |
 | `BRIDGE_GROUP_UNMENTIONED` | `context` | `context` / `ignore` |
 | `BRIDGE_CONTEXT_MAX` | `30` | 每个群缓存的未 @ 消息条数 |
 | `BRIDGE_ALLOWED_GROUPS` | 全部 | 只处理这些群，逗号分隔 |
