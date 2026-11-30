@@ -1,0 +1,135 @@
+name: dsh-onebot
+
+on:
+  pull_request:
+    paths:
+      - "adapters/dsh-onebot/**"
+      - ".github/workflows/dsh-onebot.yml"
+      - "src/**"
+      - "pyproject.toml"
+  push:
+    branches: [main]
+    paths:
+      - "adapters/dsh-onebot/**"
+      - ".github/workflows/dsh-onebot.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dsh-onebot-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: adapters/dsh-onebot
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install (stub from the repository root + adapter)
+        run: |
+          python -m pip install -e "${GITHUB_WORKSPACE}"
+          python -m pip install -e ".[dev]"
+          python -m pip show deepseek-harness-sdk deepseek-harness-runtime-bin | grep -E '^(Name|Version)'
+      - name: Lint
+        run: ruff check src tests e2e
+      - name: Unit tests (bridge + real stub, dsh replaced by a fake backend)
+        run: python -m pytest -q --durations=10
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: adapters/dsh-onebot
+          load: true
+          tags: dsh-onebot:ci
+          provenance: false
+      - name: Image facts
+        run: |
+          docker image inspect dsh-onebot:ci --format 'size={{.Size}} user={{.Config.User}} entrypoint={{.Config.Entrypoint}}'
+          docker run --rm --entrypoint python dsh-onebot:ci -c "import importlib.metadata as m; print('sdk', m.version('deepseek-harness-sdk'), 'runtime', m.version('deepseek-harness-runtime-bin'))"
+          timeout 60 docker run --rm --read-only --tmpfs /tmp --entrypoint sh -e DSH_HOME=/tmp/h dsh-onebot:ci -c 'mkdir -p /tmp/h && dsh --version </dev/null' || echo "dsh --version did not finish (ignored)"
+          docker rm -f $(docker ps -aq) >/dev/null 2>&1 || true
+      - name: Install the stub on the host
+        run: python -m pip install -e "${GITHUB_WORKSPACE}"
+      - name: End-to-end (stub -> bridge + real dsh runtime -> fake model), then restart on the same DSH_HOME
+        env:
+          WORK: ${{ runner.temp }}/e2e
+        run: |
+          mkdir -p "$WORK"
+          bash e2e/run.sh dsh-onebot:ci
+      - name: Upload e2e artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-onebot-e2e
+          path: |
+            ${{ runner.temp }}/e2e/out1
+            ${{ runner.temp }}/e2e/out2
+            ${{ runner.temp }}/e2e/*.log
+            ${{ runner.temp }}/e2e/llm.jsonl
+          if-no-files-found: warn
+
+  image:
+    if: github.event_name != 'pull_request'
+    needs: [unit, e2e]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}/dsh-onebot
+          tags: |
+            type=sha,format=long
+            type=raw,value=main,enable=${{ github.ref == 'refs/heads/main' }}
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: adapters/dsh-onebot
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+      - name: Report digest
+        working-directory: .
+        run: |
+          {
+            echo "### dsh-onebot image"
+            echo
+            echo "Pin by digest:"
+            echo
+            echo '```'
+            echo "ghcr.io/${{ github.repository }}/dsh-onebot@${{ steps.build.outputs.digest }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,56 @@
+# dsh 适配器端到端场景：私聊 / 群 @ / 群未 @ / 戳一戳。
+# 第一阶段的期望：私聊、@、戳她 → 开口；未 @ 的群消息 → 沉默（只作为下一次 @ 的上下文，不唤醒模型）。
+name: dsh-onebot-e2e
+bot: {self_id: 10000, nickname: 大肥鱼}
+message_format: array
+heartbeat_interval: 5s
+connection: {lifecycle: true, lifecycle_delay: 0s}
+
+world:
+  groups:
+    - group_id: 30003
+      name: 测试群
+      members:
+        - {user_id: 20001, nickname: 阿明, role: owner}
+        - {user_id: 20002, nickname: 小红}
+  friends:
+    - {user_id: 20001, nickname: 阿明}
+
+events:
+  - id: dm
+    kind: private_message
+    user_id: 20001
+    text: 你好，在吗
+    should_reply: true
+    at: 2s
+
+  - id: chat1
+    kind: group_message
+    user_id: 20002
+    text: 今天天气不错，下午去公园吗
+    should_reply: false
+    after_reply: dm
+    timeout: 120
+    delay: 3s
+
+  - id: mention
+    kind: group_message
+    user_id: 20001
+    segments: [{at: self}, {text: " 帮我记一下明天下午三点开会"}]
+    should_reply: true
+    delay: 5s
+
+  - id: chat2
+    kind: group_message
+    user_id: 20002
+    text: 好的我也去
+    should_reply: false
+    after_reply: mention
+    timeout: 120
+    delay: 3s
+
+  - id: poke
+    kind: poke
+    user_id: 20001
+    should_reply: true
+    delay: 5s

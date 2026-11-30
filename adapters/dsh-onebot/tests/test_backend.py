@@ -1,0 +1,194 @@
+"""DshBackend run deadline: a timed-out run is really stopped before the Session is used again.
+
+The dsh runtime is replaced by a fake ``DeepSeekHarness`` whose ``close()`` fails every pending
+run with ``TransportClosedError``, exactly like the SDK does when the runtime process goes away.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+import time
+from types import SimpleNamespace
+
+import deepseek_harness
+import pytest
+from aiohttp.test_utils import TestServer
+from deepseek_harness.errors import JsonRpcError, TransportClosedError
+
+from conftest import make_settings, private_msg
+from dsh_onebot.backend import DshBackend
+from dsh_onebot.bridge import Bridge
+
+
+class FakeRuntime:
+    """Shared record of every fake runtime process and every run on them."""
+
+    def __init__(self) -> None:
+        self.harnesses: list[FakeHarness] = []
+        self.lock = threading.Lock()
+        self.active: dict[str, int] = {}
+        self.max_active: dict[str, int] = {}
+        self.events: list[tuple[str, str, int]] = []  # (start|end, text, harness index)
+
+
+class FakeHarness:
+    runtime: FakeRuntime
+
+    def __init__(self, config) -> None:
+        self.config = config
+        self.closed = threading.Event()
+        with self.runtime.lock:
+            self.index = len(self.runtime.harnesses)
+            self.runtime.harnesses.append(self)
+
+    def start(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self.closed.set()
+
+    def resume_session(self, session_id: str):
+        raise JsonRpcError(-32000, f"no session {session_id}")
+
+    def start_session(self, session_id: str):
+        return FakeSession(self, session_id)
+
+
+class FakeSession:
+    def __init__(self, harness: FakeHarness, session_id: str) -> None:
+        self.harness = harness
+        self.id = session_id
+
+    def _closed_error(self) -> TransportClosedError:
+        return TransportClosedError("DeepSeek Harness runtime closed")
+
+    def run(self, text: str):
+        rt = self.harness.runtime
+        with rt.lock:
+            rt.active[self.id] = rt.active.get(self.id, 0) + 1
+            rt.max_active[self.id] = max(rt.max_active.get(self.id, 0), rt.active[self.id])
+            rt.events.append(("start", text, self.harness.index))
+        try:
+            if self.harness.closed.is_set():
+                raise self._closed_error()
+            if "HANG" in text:  # a model / MCP call that never returns on its own
+                self.harness.closed.wait(30)
+                raise self._closed_error()
+            if "BLOCK-FIRST" in text and self.harness.index == 0:  # slow only on the first runtime
+                self.harness.closed.wait(30)
+                raise self._closed_error()
+            if "LATE" in text:  # ignores the shutdown and still answers, after the deadline
+                time.sleep(float(text.rsplit(" ", 1)[-1]))
+            return SimpleNamespace(final_response=f"收到：{text.strip().splitlines()[-1][-20:]}",
+                                   finish_reason="completed")
+        finally:
+            with rt.lock:
+                rt.active[self.id] -= 1
+                rt.events.append(("end", text, self.harness.index))
+
+
+@pytest.fixture
+def runtime(monkeypatch):
+    rt = FakeRuntime()
+    monkeypatch.setattr(FakeHarness, "runtime", rt, raising=False)
+    monkeypatch.setattr(deepseek_harness, "DeepSeekHarness", FakeHarness)
+    return rt
+
+
+@pytest.fixture
+async def backend_factory(tmp_path):
+    made: list[DshBackend] = []
+
+    async def make(run_timeout: float, abort_grace: float = 10.0) -> DshBackend:
+        settings = make_settings(dsh_home=str(tmp_path / "home"), workspace=str(tmp_path / "ws"),
+                                 run_timeout=run_timeout)
+        backend = DshBackend(settings)
+        backend.abort_grace = abort_grace
+        await backend.start()
+        made.append(backend)
+        return backend
+
+    yield make
+    for b in made:
+        await b.close()
+
+
+def ends_before_start(events, first: str, second: str) -> bool:
+    end = next(i for i, e in enumerate(events) if e[0] == "end" and first in e[1])
+    start = next(i for i, e in enumerate(events) if e[0] == "start" and second in e[1])
+    return end < start
+
+
+async def test_timeout_stops_the_run_before_returning(runtime, backend_factory):
+    backend = await backend_factory(run_timeout=0.3)
+    with pytest.raises(asyncio.TimeoutError):
+        await backend.run("qq-private-1", "HANG")
+    # The runtime that ran it was shut down and replaced, and the worker already returned.
+    assert runtime.harnesses[0].closed.is_set() and len(runtime.harnesses) == 2
+    assert runtime.active["qq-private-1"] == 0
+    assert backend.ready is True
+    out = await backend.run("qq-private-1", "第二条")
+    assert out.final_response == "收到：第二条"
+    assert runtime.events[-1] == ("end", "第二条", 1)
+    assert runtime.max_active["qq-private-1"] == 1
+
+
+async def test_late_result_is_discarded(runtime, backend_factory):
+    backend = await backend_factory(run_timeout=0.2)
+    with pytest.raises(asyncio.TimeoutError):
+        await backend.run("qq-private-1", "LATE 0.5")
+    # backend.run waited for the worker, which answered after the deadline: nothing is left running.
+    assert runtime.active["qq-private-1"] == 0
+    assert ("end", "LATE 0.5", 0) in runtime.events
+
+
+async def test_other_sessions_in_flight_are_retried_once_on_the_new_runtime(runtime, backend_factory):
+    backend = await backend_factory(run_timeout=1.0)
+    hung = asyncio.ensure_future(backend.run("qq-group-1", "HANG"))
+    await asyncio.sleep(0.5)  # well inside the hung run's 1s deadline, with 0.5s to spare on its own
+    other = asyncio.ensure_future(backend.run("qq-private-2", "BLOCK-FIRST 你好"))
+    with pytest.raises(asyncio.TimeoutError):
+        await hung
+    out = await asyncio.wait_for(other, 5)
+    assert out.final_response.endswith("你好")
+    # Exactly one restart: the aborted run is not retried and the other run did not restart again.
+    assert len(runtime.harnesses) == 2
+    assert [e for e in runtime.events if e[1] == "HANG"] == [("start", "HANG", 0), ("end", "HANG", 0)]
+
+
+async def test_worker_outliving_grace_keeps_session_serial(runtime, backend_factory):
+    backend = await backend_factory(run_timeout=0.2, abort_grace=0.1)
+    with pytest.raises(asyncio.TimeoutError):
+        await backend.run("qq-private-1", "LATE 0.8")
+    assert backend.ready is False  # reported via /readyz
+    out = await backend.run("qq-private-1", "第二条")
+    assert out.final_response == "收到：第二条"
+    assert ends_before_start(runtime.events, "LATE", "第二条")
+    assert runtime.max_active["qq-private-1"] == 1
+    assert backend.ready is True  # back once the straggler ended
+
+
+async def test_bridge_timeout_then_next_message_on_same_session(runtime, backend_factory, onebot):
+    backend = await backend_factory(run_timeout=0.3)
+    bridge = Bridge(backend.settings, backend)
+    server = TestServer(bridge.server.app(), host="127.0.0.1")
+    await server.start_server()
+    client = None
+    try:
+        client = await onebot(server)
+        await asyncio.wait_for(client.got_action.wait(), 3)
+        await client.event(private_msg(1, 20001, "HANG"))
+        await client.event(private_msg(2, 20001, "第二条"))  # right behind the slow one
+        sends = await client.wait_sends(1, timeout=5)
+        await asyncio.sleep(0.2)
+        assert len(client.sends()) == 1  # the timed-out turn never answers, not even late
+        assert sends[0]["params"]["message"][-1]["data"]["text"].endswith("第二条")
+        assert ends_before_start(runtime.events, "HANG", "第二条")
+        assert runtime.max_active["qq-private-20001"] == 1
+        assert len(runtime.harnesses) == 2
+    finally:
+        await bridge.drain_tasks()
+        if client is not None:  # disconnect first, or the server's graceful shutdown waits on the open WS
+            await client.close()
+        await server.close()
