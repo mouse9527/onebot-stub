@@ -1,0 +1,178 @@
+"""Settings from environment variables, and the generated dsh profile patch."""
+
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# Rows of the shipped `sdk` profile (dsh-base + sdk-app bundle layers, dsh-v0.2.2-rc.2) whose tools
+# must not exist for the PoC: shell, file read/write/search, background jobs, web, workflow/PTC,
+# the model-callable plugin manager, Office, file presentation, interactive questions (nobody can
+# answer them in QQ), skills and working-directory changes. `disabled: true` drops the row, so
+# the tool is never registered and a call returns UNKNOWN_TOOL. `tool-cordis` / `tool-document`
+# exist only in the web-app presets, not in the sdk profile, so they are not listed here.
+DEFAULT_DISABLED_ROWS: tuple[str, ...] = (
+    "tool-bash",
+    "tool-pwsh",
+    "tool-jobs",
+    "tool-fs",
+    "tool-fs-search",
+    "tool-web",
+    "tool-workflow",
+    "tool-plugin-manager",
+    "tool-office",
+    "skill-office",
+    "present",
+    "tool-ask-user",
+    "tool-skill",
+    "tool-working-directory",
+)
+
+
+def _bool(value: str | None, default: bool) -> bool:
+    if value is None or value.strip() == "":
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _list(value: str | None) -> list[str]:
+    if not value:
+        return []
+    return [item.strip() for item in value.replace("\n", ",").split(",") if item.strip()]
+
+
+def _listen(value: str) -> tuple[str, int]:
+    host, _, port = value.rpartition(":")
+    if not host or not port.isdigit():
+        raise ValueError(f"listen address must be host:port, got {value!r}")
+    return host, int(port)
+
+
+@dataclass
+class Settings:
+    # OneBot side: we are the reverse-WS server; the OneBot implementation (or the stub) dials in.
+    listen_host: str = "0.0.0.0"
+    listen_port: int = 6700
+    ws_path: str = "/onebot/v11/ws"
+    token: str = ""
+    action_timeout: float = 30.0
+
+    # dsh side.
+    dsh_home: str = ""
+    workspace: str = ""
+    profile: str = "sdk"
+    dsh_bin: str | None = None
+    extra_patches: list[str] = field(default_factory=list)
+    provider: str = "litellm"
+    model: str = ""
+    max_tokens: int | None = None
+    llm_base_url: str = ""
+    llm_api_key_env: str = "LITELLM_API_KEY"
+    llm_api: str = "openai-completions"
+    llm_models: list[str] = field(default_factory=list)
+    disabled_rows: list[str] = field(default_factory=lambda: list(DEFAULT_DISABLED_ROWS))
+    persona_file: str | None = None
+    initialize_timeout: float = 120.0
+    run_timeout: float = 300.0
+
+    # Bridge policy.
+    group_unmentioned: str = "context"  # context | ignore
+    context_max: int = 30
+    allowed_groups: set[int] | None = None
+    quote_in_group: bool = True
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
+        env = os.environ if env is None else env
+        s = cls()
+        if env.get("ONEBOT_LISTEN"):
+            s.listen_host, s.listen_port = _listen(env["ONEBOT_LISTEN"])
+        s.ws_path = env.get("ONEBOT_PATH", s.ws_path) or s.ws_path
+        s.token = env.get("ONEBOT_TOKEN", "")
+        if env.get("ONEBOT_ACTION_TIMEOUT"):
+            s.action_timeout = float(env["ONEBOT_ACTION_TIMEOUT"])
+
+        s.dsh_home = env.get("DSH_HOME", "")
+        s.workspace = env.get("DSH_WORKSPACE", "") or (str(Path(s.dsh_home) / "workspace") if s.dsh_home else "")
+        s.profile = env.get("DSH_PROFILE", s.profile) or s.profile
+        s.dsh_bin = env.get("DSH_BIN") or None
+        s.extra_patches = _list(env.get("DSH_PATCHES"))
+        s.provider = env.get("DSH_PROVIDER", s.provider) or s.provider
+        s.model = env.get("DSH_MODEL", "")
+        if env.get("DSH_MAX_TOKENS"):
+            s.max_tokens = int(env["DSH_MAX_TOKENS"])
+        s.llm_base_url = env.get("LLM_BASE_URL", "")
+        s.llm_api_key_env = env.get("LLM_API_KEY_ENV", s.llm_api_key_env) or s.llm_api_key_env
+        s.llm_api = env.get("LLM_API", s.llm_api) or s.llm_api
+        s.llm_models = _list(env.get("LLM_MODELS")) or ([s.model] if s.model else [])
+        if "DSH_DISABLED_ROWS" in env:
+            s.disabled_rows = _list(env["DSH_DISABLED_ROWS"])
+        s.persona_file = env.get("DSH_PERSONA_FILE") or None
+        if env.get("DSH_INITIALIZE_TIMEOUT"):
+            s.initialize_timeout = float(env["DSH_INITIALIZE_TIMEOUT"])
+        if env.get("DSH_RUN_TIMEOUT"):
+            s.run_timeout = float(env["DSH_RUN_TIMEOUT"])
+
+        mode = (env.get("BRIDGE_GROUP_UNMENTIONED") or s.group_unmentioned).strip().lower()
+        if mode not in {"context", "ignore"}:
+            raise ValueError(f"BRIDGE_GROUP_UNMENTIONED must be context or ignore, got {mode!r}")
+        s.group_unmentioned = mode
+        if env.get("BRIDGE_CONTEXT_MAX"):
+            s.context_max = int(env["BRIDGE_CONTEXT_MAX"])
+        groups = _list(env.get("BRIDGE_ALLOWED_GROUPS"))
+        s.allowed_groups = {int(g) for g in groups} if groups else None
+        s.quote_in_group = _bool(env.get("BRIDGE_QUOTE_IN_GROUP"), True)
+        return s
+
+    def validate(self) -> None:
+        problems = []
+        if not self.token:
+            problems.append("ONEBOT_TOKEN is required (the OneBot side must authenticate)")
+        if not self.dsh_home:
+            problems.append("DSH_HOME is required (the SDK never falls back to ~/.dsh)")
+        if not self.model:
+            problems.append("DSH_MODEL is required")
+        if self.llm_base_url and not self.llm_models:
+            problems.append("LLM_MODELS (or DSH_MODEL) must name at least one model for the LLM route")
+        if problems:
+            raise ValueError("; ".join(problems))
+
+    # ------------------------------------------------------------------ dsh profile patch
+
+    def patch_rows(self) -> list[dict]:
+        """Cordis patch rows for this deployment (applied after the profile and $DSH_HOME layers).
+
+        A patch replaces a targeted row's whole ``config``; rows we do not name keep the
+        shipped value.
+        """
+        rows: list[dict] = []
+        if self.llm_base_url:
+            route: dict = {
+                "displayName": self.provider,
+                "apiKeyEnv": self.llm_api_key_env,
+                "api": self.llm_api,
+                "baseURL": self.llm_base_url,
+                "models": [{"id": m} for m in self.llm_models],
+            }
+            if self.llm_api == "openai-completions":
+                # Gateways such as LiteLLM reject the `developer` role and `max_completion_tokens`.
+                route["compat"] = {"supportsDeveloperRole": False, "maxTokensField": "max_tokens"}
+            rows.append({"id": "llm-pi-ai", "config": {"providers": {self.provider: route}}})
+        if self.model:
+            rows.append({"id": "agent-default-model", "config": {"provider": self.provider, "model": self.model}})
+        for row in self.disabled_rows:
+            rows.append({"id": row, "disabled": True})
+        if self.persona_file:
+            persona = Path(self.persona_file).read_text(encoding="utf-8")
+            rows.append({"id": "system-prompt", "config": {"personaPrefix": persona}})
+        return rows
+
+    def write_patch(self) -> Path:
+        """Write the generated patch under $DSH_HOME/bridge/ (JSON is valid YAML)."""
+        target = Path(self.dsh_home) / "bridge" / "generated.patch.yml"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(self.patch_rows(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return target

@@ -1,0 +1,8 @@
+# The stub dials the bridge (reverse WS), as NapCat would in production.
+targets:
+  - name: dsh
+    role: reverse
+    url: ws://127.0.0.1:6700/onebot/v11/ws
+    token_env: DSH_ONEBOT_TOKEN
+    reconnect: {initial: 1s, max: 10s}
+    notes: dsh-onebot 适配器 + dsh SDK 运行时；未 @ 群消息只进上下文（BRIDGE_GROUP_UNMENTIONED=context）；假模型

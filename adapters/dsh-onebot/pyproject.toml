@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dsh-onebot"
+version = "0.1.0"
+description = "Minimal OneBot v11 bridge for DeepSeek Harness (dsh) over its SDK JSON-RPC runtime (PoC)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "aiohttp>=3.9,<4",
+  # Pinned exactly: the SDK pins the dsh runtime wheel (deepseek-harness-runtime-bin) to the same
+  # version, so this one line fixes the dsh runtime version too (dsh-v0.2.2-rc.2, ddac967).
+  "deepseek-harness-sdk==0.2.2rc2",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8",
+  "pytest-asyncio>=0.24",
+  "ruff>=0.5",
+]
+
+[project.scripts]
+dsh-onebot = "dsh_onebot.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dsh_onebot"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+ignore = ["E501", "B008", "B905"]
