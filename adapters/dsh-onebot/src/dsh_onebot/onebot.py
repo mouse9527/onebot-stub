@@ -18,10 +18,23 @@ MAX_FRAME = 8 * 1024 * 1024
 
 
 class ActionError(RuntimeError):
-    def __init__(self, action: str, response: dict | None, reason: str) -> None:
+    """An action that did not succeed.
+
+    ``kind`` says what is known about it: ``failed`` — the OneBot side answered with a failure, so
+    nothing was published and the same action may be sent again; ``not_sent`` — the connection was
+    gone before the frame left; ``timeout`` / ``closed`` — the frame left but no answer arrived, so it
+    may or may not have been published (never resent automatically).
+    """
+
+    def __init__(self, action: str, response: dict | None, reason: str, kind: str = "failed") -> None:
         super().__init__(f"{action}: {reason}")
         self.action = action
         self.response = response
+        self.kind = kind
+
+    @property
+    def retryable(self) -> bool:
+        return self.kind in ("failed", "not_sent")
 
 
 class Connection:
@@ -43,12 +56,15 @@ class Connection:
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending[echo] = fut
         try:
-            await self.ws.send_str(json.dumps({"action": action, "params": params or {}, "echo": echo}, ensure_ascii=False))
+            try:
+                await self.ws.send_str(json.dumps({"action": action, "params": params or {}, "echo": echo}, ensure_ascii=False))
+            except ConnectionResetError as exc:  # the frame never left: safe to send again elsewhere
+                raise ActionError(action, None, "connection closed before sending", "not_sent") from exc
             response = await asyncio.wait_for(fut, timeout)
         except asyncio.TimeoutError as exc:
-            raise ActionError(action, None, f"no response within {timeout:.0f}s") from exc
+            raise ActionError(action, None, f"no response within {timeout:.0f}s", "timeout") from exc
         except ConnectionResetError as exc:
-            raise ActionError(action, None, "connection closed") from exc
+            raise ActionError(action, None, "connection closed", "closed") from exc
         finally:
             self._pending.pop(echo, None)
         status = response.get("status")

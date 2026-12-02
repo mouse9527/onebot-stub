@@ -1,0 +1,19 @@
+# restart-reminder.yaml 的第 2 段：重启后桩重新连上，期望收到停机期间到点的那条提醒（私聊 20002）。
+# 这里只放一条普通私聊，确认重启后同一会话照常对话；提醒的到达由 e2e/check_phase2.py 在桩的记录里找。
+name: dsh-onebot-e2e-restart-reminder-after
+bot: {self_id: 10000, nickname: 大肥鱼}
+message_format: array
+heartbeat_interval: 5s
+connection: {lifecycle: true, lifecycle_delay: 0s}
+
+world:
+  friends:
+    - {user_id: 20002, nickname: 小红}
+
+events:
+  - id: after
+    kind: private_message
+    user_id: 20002
+    text: 重启后还在吗
+    should_reply: true
+    at: 15s

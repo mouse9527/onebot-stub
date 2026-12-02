@@ -7,6 +7,7 @@ run with ``TransportClosedError``, exactly like the SDK does when the runtime pr
 from __future__ import annotations
 
 import asyncio
+import queue
 import threading
 import time
 from types import SimpleNamespace
@@ -32,12 +33,51 @@ class FakeRuntime:
         self.events: list[tuple[str, str, int]] = []  # (start|end, text, harness index)
 
 
+class FakeSubscription:
+    def __init__(self) -> None:
+        self.queue: queue.Queue = queue.Queue()
+        self.closed = False
+
+    def next(self, timeout_seconds=None):
+        try:
+            item = self.queue.get(timeout=timeout_seconds)
+        except queue.Empty as exc:
+            raise TimeoutError("timed out waiting for an SDK notification") from exc
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeClient:
+    """The SDK client's notification fan-out: every subscriber gets every notification."""
+
+    def __init__(self) -> None:
+        self.subscriptions: list[FakeSubscription] = []
+
+    def subscribe_notifications(self, notification_filter=None) -> FakeSubscription:
+        sub = FakeSubscription()
+        self.subscriptions.append(sub)
+        return sub
+
+    def notify(self, method: str, payload: dict) -> None:
+        for sub in self.subscriptions:
+            sub.queue.put(SimpleNamespace(method=method, payload=payload))
+
+    def fail(self) -> None:
+        for sub in self.subscriptions:
+            sub.queue.put(TransportClosedError("DeepSeek Harness runtime closed"))
+
+
 class FakeHarness:
     runtime: FakeRuntime
 
     def __init__(self, config) -> None:
         self.config = config
         self.closed = threading.Event()
+        self.client = FakeClient()
         with self.runtime.lock:
             self.index = len(self.runtime.harnesses)
             self.runtime.harnesses.append(self)
@@ -47,6 +87,7 @@ class FakeHarness:
 
     def close(self) -> None:
         self.closed.set()
+        self.client.fail()
 
     def resume_session(self, session_id: str):
         raise JsonRpcError(-32000, f"no session {session_id}")
@@ -192,3 +233,28 @@ async def test_bridge_timeout_then_next_message_on_same_session(runtime, backend
         if client is not None:  # disconnect first, or the server's graceful shutdown waits on the open WS
             await client.close()
         await server.close()
+
+
+async def test_notifications_reach_listeners_per_runtime(runtime, backend_factory):
+    backend = await backend_factory(run_timeout=0.3)
+    got: list[tuple[str, dict]] = []
+    backend.add_listener(lambda m, p: got.append((m, p)))
+    first = runtime.harnesses[0]
+    assert first.client.subscriptions, "subscribed before the runtime started"
+    first.client.notify("session.event", {"sessionId": "qq-group-1", "event": {"type": "turn/start"}})
+    for _ in range(100):
+        if got:
+            break
+        await asyncio.sleep(0.01)
+    assert got == [("session.event", {"sessionId": "qq-group-1", "event": {"type": "turn/start"}})]
+    # a restart closes the old subscription and announces the new runtime
+    with pytest.raises(asyncio.TimeoutError):
+        await backend.run("qq-private-1", "HANG")
+    assert first.client.subscriptions[0].closed
+    assert ("runtime.restarted", {"generation": 2}) in got
+    runtime.harnesses[1].client.notify("session.status", {"sessionId": "x", "status": "idle"})
+    for _ in range(100):
+        if got[-1][0] == "session.status":
+            break
+        await asyncio.sleep(0.01)
+    assert got[-1] == ("session.status", {"sessionId": "x", "status": "idle"})

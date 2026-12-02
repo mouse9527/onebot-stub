@@ -32,6 +32,7 @@ async def _start_backend(backend: DshBackend) -> None:
 async def serve(settings: Settings) -> None:
     backend = DshBackend(settings)
     bridge = Bridge(settings, backend)
+    bridge.attach_runtime_events(asyncio.get_running_loop())
     runner = web.AppRunner(bridge.server.app(), access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, settings.listen_host, settings.listen_port)

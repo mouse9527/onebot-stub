@@ -1,8 +1,17 @@
 """Deterministic OpenAI-compatible Chat Completions server for the e2e job (stands in for LiteLLM).
 
-Replies ``好的，收到：<last line of the last user message>``; a prompt containing
-``[SILENT-ME]`` gets ``[SILENT]``. Every request is appended to a JSONL log (model, roles,
-tool names, which output-cap field was used) so the job can assert on what dsh actually sent.
+The current turn's input is every user message after the last assistant message. Replies:
+
+- a ``[SCHEDULE REMINDER`` delivery → ``REMINDER-FIRED <reminder prompt>``;
+- ``SCHEDULE-ME-<n>`` → a ``schedule_create`` tool call for a one-time reminder ``n`` seconds from
+  now on this Session; after the tool result → ``SCHEDULED <n>s``;
+- a judge prompt (un-@ group messages, ``没有 @ 你``) → speaks only when one of the new messages
+  names ``大肥鱼``, otherwise ``[SILENT]``;
+- ``[SILENT-ME]`` → ``[SILENT]``;
+- anything else → ``好的，收到：<last line of the bridge prompt>``.
+
+Every request is appended to a JSONL log (model, roles, tool names, which output-cap field was
+used) so the job can assert on what dsh actually sent.
 
 Usage: python fake_llm.py --port 4000 --log requests.jsonl
 """
@@ -11,8 +20,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from aiohttp import web
@@ -28,12 +39,54 @@ def _text(content) -> str:
     return ""
 
 
-def reply_for(messages: list[dict]) -> str:
-    user = [m for m in messages if m.get("role") == "user"]
-    text = _text(user[-1].get("content")) if user else ""
-    if "[SILENT-ME]" in text:
+_SCHEDULE_ME = re.compile(r"SCHEDULE-ME-(\d+)")
+_REMINDER_PROMPT = re.compile(r'reminder_prompt(?:_json)?"?\s*[:=]\s*"((?:[^"\\]|\\.)*)"')
+
+
+def turn_inputs(messages: list[dict]) -> list[str]:
+    """User texts of the current turn: everything after the last assistant message."""
+    out: list[str] = []
+    for m in messages:
+        if m.get("role") == "assistant":
+            out = []
+        elif m.get("role") == "user":
+            out.append(_text(m.get("content")))
+    return out
+
+
+def _judge(text: str) -> str:
+    new = text.split("---")[0].splitlines()[1:]
+    return "我在呢，叫我啦？" if any("大肥鱼" in line for line in new) else "[SILENT]"
+
+
+def reply_for(messages: list[dict], tools: list[str] | None = None) -> str | dict:
+    """Text to answer with, or a dict describing one tool call."""
+    tools = tools or []
+    if messages and messages[-1].get("role") == "tool":
+        users = [_text(m.get("content")) for m in messages if m.get("role") == "user"]
+        seconds = next((m.group(1) for t in reversed(users) for m in [_SCHEDULE_ME.search(t)] if m), "?")
+        return f"SCHEDULED {seconds}s"
+    inputs = turn_inputs(messages)
+    joined = "\n".join(inputs)
+    if "[SCHEDULE REMINDER" in joined:
+        found = _REMINDER_PROMPT.search(joined)
+        return f"REMINDER-FIRED {found.group(1) if found else ''}".strip()
+    found = _SCHEDULE_ME.search(joined)
+    tool = next((t for t in tools if t and t.endswith("schedule_create")), None)
+    if found and tool:
+        due = datetime.now(timezone.utc) + timedelta(seconds=int(found.group(1)))
+        return {"name": tool, "arguments": {
+            "title": "提醒喝水",
+            "prompt": "到点了，提醒对方喝水（e2e）",
+            "rrule": f"DTSTART:{due:%Y%m%dT%H%M%S}Z\nRRULE:FREQ=DAILY;COUNT=1",
+            "target": "this_session",
+        }}
+    if "[SILENT-ME]" in joined:
         return "[SILENT]"
-    lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip() and not ln.strip().startswith("（")]
+    prompt = next((t for t in reversed(inputs) if t.lstrip().startswith("[QQ ")), inputs[-1] if inputs else "")
+    if "没有 @ 你" in prompt:
+        return _judge(prompt)
+    lines = [ln.strip() for ln in prompt.strip().splitlines() if ln.strip() and not ln.strip().startswith("（")]
     last = lines[-1] if lines else ""
     return f"好的，收到：{last[:60]}"
 
@@ -49,7 +102,9 @@ def build_app(log_path: Path) -> web.Application:
         body = await request.json()
         messages = body.get("messages") or []
         tools = [t.get("function", {}).get("name") for t in body.get("tools") or [] if isinstance(t, dict)]
-        text = reply_for(messages)
+        answer = reply_for(messages, tools)
+        call = answer if isinstance(answer, dict) else None
+        text = "" if call else answer
         entry = {
             "t": time.time(),
             "model": body.get("model"),
@@ -61,7 +116,9 @@ def build_app(log_path: Path) -> web.Application:
             "has_bearer": auth.startswith("Bearer ") and len(auth) > 7,
             "last_user": _text(next((m.get("content") for m in reversed(messages) if m.get("role") == "user"), "")),
             "user_texts": [_text(m.get("content")) for m in messages if m.get("role") == "user"],
+            "turn_inputs": turn_inputs(messages),
             "reply": text,
+            "tool_call": call,
         }
         with log_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -70,10 +127,18 @@ def build_app(log_path: Path) -> web.Application:
         created = int(time.time())
         model = body.get("model") or MODEL
         usage = {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110}
+        tool_calls = None
+        if call:
+            tool_calls = [{"index": 0, "id": f"call_{uuid.uuid4().hex[:12]}", "type": "function",
+                           "function": {"name": call["name"], "arguments": json.dumps(call["arguments"], ensure_ascii=False)}}]
+        finish = "tool_calls" if call else "stop"
         if not body.get("stream"):
+            message = {"role": "assistant", "content": text or None}
+            if tool_calls:
+                message["tool_calls"] = [{k: v for k, v in tc.items() if k != "index"} for tc in tool_calls]
             return web.json_response({
                 "id": cid, "object": "chat.completion", "created": created, "model": model,
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                "choices": [{"index": 0, "message": message, "finish_reason": finish}],
                 "usage": usage,
             })
         resp = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
@@ -86,7 +151,9 @@ def build_app(log_path: Path) -> web.Application:
         await emit({**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]})
         for i in range(0, len(text), 8):
             await emit({**base, "choices": [{"index": 0, "delta": {"content": text[i : i + 8]}, "finish_reason": None}]})
-        await emit({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+        if tool_calls:
+            await emit({**base, "choices": [{"index": 0, "delta": {"tool_calls": tool_calls}, "finish_reason": None}]})
+        await emit({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
         await emit({**base, "choices": [], "usage": usage})
         await resp.write(b"data: [DONE]\n\n")
         await resp.write_eof()

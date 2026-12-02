@@ -1,0 +1,63 @@
+# 第二阶段端到端：定时任务到点回到原聊天（私聊 + 群）、重复事件只回一次、发送失败重试。
+# 桥以 BRIDGE_GROUP_UNMENTIONED=judge 运行；模型是 e2e/fake_llm.py（SCHEDULE-ME-<秒> 触发 schedule_create）。
+name: dsh-onebot-e2e-phase2
+bot: {self_id: 10000, nickname: 大肥鱼}
+message_format: array
+heartbeat_interval: 5s
+connection: {lifecycle: true, lifecycle_delay: 0s}
+
+world:
+  groups:
+    - group_id: 30003
+      name: 测试群
+      members:
+        - {user_id: 20001, nickname: 阿明, role: owner}
+        - {user_id: 20002, nickname: 小红}
+  friends:
+    - {user_id: 20001, nickname: 阿明}
+
+faults:
+  # 第 1 次发群消息回 retcode 1200（NapCat 遇到过的「识别URL失败」）：桥应重试，同一内容第二次发出
+  - match: {action: send_group_msg, nth: 1}
+    do: {retcode: 1200, message: 识别URL失败}
+
+events:
+  - id: retry
+    kind: group_message
+    user_id: 20001
+    segments: [{at: self}, {text: " RETRY-ME 这条第一次发送会失败"}]
+    should_reply: true
+    at: 2s
+
+  - id: dup-src
+    kind: group_message
+    user_id: 20001
+    segments: [{at: self}, {text: " DUP-ME 现在几点"}]
+    should_reply: true
+    after_reply: retry
+    timeout: 60
+    delay: 2s
+
+  - id: dup
+    kind: repeat
+    ref: dup-src
+    delay: 1s
+    note: 同一事件重复投递，期望只回一次
+
+  - id: sched-private
+    kind: private_message
+    user_id: 20001
+    text: SCHEDULE-ME-20 二十秒后提醒我喝水
+    should_reply: true
+    after_reply: dup-src
+    timeout: 60
+    delay: 2s
+
+  - id: sched-group
+    kind: group_message
+    user_id: 20001
+    segments: [{at: self}, {text: " SCHEDULE-ME-25 二十五秒后在群里提醒大家喝水"}]
+    should_reply: true
+    after_reply: sched-private
+    timeout: 60
+    delay: 2s

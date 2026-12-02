@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dsh-onebot"
-version = "0.1.0"
+version = "0.2.0"
 description = "Minimal OneBot v11 bridge for DeepSeek Harness (dsh) over its SDK JSON-RPC runtime (PoC)"
 readme = "README.md"
 requires-python = ">=3.11"

@@ -9,6 +9,11 @@ restarts the runtime process (closing the transport fails every pending SDK wait
 returns promptly), and ``run`` raises only after that worker has really finished. Its late result
 is discarded, and the next turn on the same Session cannot overlap it. Runs of other Sessions that
 were in flight on the killed runtime are retried once on the new runtime, as for any transport loss.
+
+Besides runs, every runtime process gets one unfiltered notification subscription (registered
+before the process starts, so reminders that fire right after initialization are not missed). A
+pump thread hands each notification to the registered listeners; the bridge uses it to deliver
+the replies of turns it did not start (see activity.py).
 """
 
 from __future__ import annotations
@@ -19,8 +24,10 @@ import os
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any, Protocol
 
+from .activity import bridge_reply
 from .config import Settings
 
 log = logging.getLogger("dsh_onebot.backend")
@@ -43,8 +50,15 @@ class _RunState:
     generation: int = 0  # runtime generation the current attempt runs on
 
 
+#: Called from a pump thread with (method, payload) of every runtime notification, and with
+#: ("runtime.restarted", {"generation": n}) when a new runtime process took over.
+NotificationListener = Callable[[str, dict], None]
+
+
 class Backend(Protocol):
     ready: bool
+
+    def add_listener(self, listener: NotificationListener) -> None: ...
 
     async def start(self) -> None: ...
 
@@ -71,6 +85,30 @@ class DshBackend:
         self._inflight: dict[str, asyncio.Future] = {}  # session id -> worker of its latest run
         self._stuck: set[str] = set()  # sessions whose aborted worker outlived abort_grace
         self._patch_path: Path | None = None
+        self._listeners: list[NotificationListener] = []
+        self._subscription: Any = None
+
+    def add_listener(self, listener: NotificationListener) -> None:
+        self._listeners.append(listener)
+
+    def _emit(self, method: str, payload: dict) -> None:
+        for listener in list(self._listeners):
+            try:
+                listener(method, payload)
+            except Exception:
+                log.exception("notification listener failed for %s", method)
+
+    def _pump(self, subscription: Any, generation: int, stop: threading.Event) -> None:
+        """Forward one runtime's notifications until its transport closes (or it never started)."""
+        while not stop.is_set():
+            try:
+                notification = subscription.next(timeout_seconds=1.0)
+            except TimeoutError:
+                continue
+            except BaseException as exc:  # TransportClosedError when the runtime goes away
+                log.info("notification pump of runtime generation %d stopped: %s", generation, type(exc).__name__)
+                return
+            self._emit(notification.method, notification.payload if isinstance(notification.payload, dict) else {})
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -106,12 +144,31 @@ class DshBackend:
             shutdown_timeout_seconds=5.0,
         )
         harness = DeepSeekHarness(config)
-        harness.start()
+        # Subscribe before the process starts: due reminders run right after initialization. The
+        # new generation is announced before its pump can deliver anything, so listeners that reset
+        # per-runtime state never drop events of the new runtime.
+        subscription = harness.client.subscribe_notifications()
+        with self._lock:
+            generation = self._generation + 1
+        self._emit("runtime.restarted", {"generation": generation})
+        stop = threading.Event()
+        threading.Thread(target=self._pump, args=(subscription, generation, stop), name=f"dsh-notify-{generation}",
+                         daemon=True).start()
+        try:
+            harness.start()
+        except BaseException:
+            stop.set()
+            subscription.close()
+            try:
+                harness.close()
+            except Exception:  # best effort
+                log.exception("closing a dsh runtime that failed to start")
+            raise
         with self._lock:
             self._harness = harness
-            self._generation += 1
+            self._subscription = subscription
+            self._generation = generation
             self._sessions.clear()
-            generation = self._generation
         log.info("dsh runtime ready (generation=%d profile=%s provider=%s model=%s patches=%s)",
                  generation, s.profile, s.provider, s.model, patches)
 
@@ -119,12 +176,15 @@ class DshBackend:
         """Close the current runtime process. Callers hold ``_restart_lock``."""
         with self._lock:
             harness, self._harness = self._harness, None
+            subscription, self._subscription = self._subscription, None
             self._sessions.clear()
         if harness is not None:
             try:
                 harness.close()
             except Exception:  # best effort
                 log.exception("closing dsh runtime failed")
+        if subscription is not None:
+            subscription.close()
 
     def _restart_sync(self, expected_generation: int, reason: str) -> bool:
         """Replace the runtime unless someone already replaced generation ``expected_generation``."""
@@ -209,7 +269,8 @@ class DshBackend:
                 self._restart_sync(state.generation, f"transport closed during run on {session_id}")
         if state.cancel.is_set():
             raise RunAborted(session_id)  # finished after its deadline: the bridge has moved on
-        return RunOutcome(session_id=session_id, final_response=result.final_response or "", finish_reason=result.finish_reason)
+        reply = bridge_reply(list(getattr(result, "events", None) or []), result.final_response or "")
+        return RunOutcome(session_id=session_id, final_response=reply, finish_reason=result.finish_reason)
 
     def _abort_sync(self, session_id: str, state: _RunState) -> None:
         state.cancel.set()
