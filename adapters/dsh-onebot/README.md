@@ -16,7 +16,7 @@ NapCat / onebot-stub ──反向 WS──▶ dsh-onebot（OneBot 服务端，:6
 |---|---|
 | 私聊 | 每个好友一个 dsh Session（`qq-private-<QQ>`），一条消息 = 一轮；回复用 `send_private_msg` |
 | 群消息 @ 了她 | 每个群一个 Session（`qq-group-<群号>`）；回复用 `send_group_msg`，带 `reply` 段引用原消息 |
-| 群消息未 @ | 按 `BRIDGE_GROUP_UNMENTIONED`：`context`（默认）**不唤醒模型**，缓存起来，在该群下一次被 @ 时作为「你没被 @ 时群里的消息」一并送入；`ignore` 直接丢弃；**`judge`（第二阶段）**：按群攒一批（安静 `BRIDGE_JUDGE_DEBOUNCE` 秒或攒满 `BRIDGE_JUDGE_MAX_BATCH` 条），作为单独一轮交给她，**由她自己决定**接话还是回 `[SILENT]`；接话时引用这批的最后一条。攒批期间有人 @ 她，这批并入那次 @ 的上下文 |
+| 群消息未 @ | 按 `BRIDGE_GROUP_UNMENTIONED`：`context`（默认）**不唤醒模型**，缓存起来，在该群下一次被 @ 时作为「你没被 @ 时群里的消息」一并送入；`ignore` 直接丢弃；**`judge`（第二阶段）**：按群攒一批（安静 `BRIDGE_JUDGE_DEBOUNCE` 秒或攒满 `BRIDGE_JUDGE_MAX_BATCH` 条），作为单独一轮交给她，**由她自己决定**接话还是回 `[SILENT]`；接话时引用这批的最后一条。攒批期间有人 @ 她或戳她，这批先单独交给她判断，再处理那次 @（同一 Session 串行，各自引用各自回应的消息） |
 | 戳一戳（目标是她） | 视为被叫到，按群 / 私聊各自起一轮 |
 | 群撤回 | 从还没送出的未 @ 缓存里删掉被撤回的那条 |
 | 回复为空或以 `[SILENT]` 开头 | 什么也不发 |

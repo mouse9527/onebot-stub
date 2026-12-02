@@ -58,16 +58,19 @@ async def test_judge_mode_she_decides_on_unmentioned_messages(bridge_env, onebot
     assert len(backend.calls) == 2 and "今天天气不错" not in backend.calls[1][1]
 
 
-async def test_judge_mode_pending_messages_ride_along_with_a_mention(bridge_env, onebot):
+async def test_judge_mode_pending_batch_gets_its_own_turn_before_a_mention(bridge_env, onebot):
     _bridge, backend, server = await bridge_env(group_unmentioned="judge", judge_debounce=0.5)
     client = await onebot(server)
     await asyncio.wait_for(client.got_action.wait(), 3)
-    await client.event(group_msg(11, 20002, [text("背景一句")]))
-    await client.event(group_msg(12, 20001, [AT_ME, text(" 你看呢")]))
-    await client.wait_sends(1)
+    await client.event(group_msg(11, 20003, [text("大肥鱼你觉得呢？")]))
+    await client.event(group_msg(12, 20001, [AT_ME, text(" 你看呢")]))  # right behind it
+    sends = await client.wait_sends(2)
     await asyncio.sleep(0.7)  # the debounce would have fired by now
-    assert len(backend.calls) == 1
-    assert "背景一句" in backend.calls[0][1] and "对你说: @你 你看呢" in backend.calls[0][1]
+    assert len(backend.calls) == 2
+    assert "没有 @ 你" in backend.calls[0][1] and "大肥鱼你觉得呢" in backend.calls[0][1]
+    assert "对你说: @你 你看呢" in backend.calls[1][1] and "大肥鱼你觉得呢" not in backend.calls[1][1]
+    # each answer quotes the message it answers
+    assert [s["params"]["message"][0]["data"]["id"] for s in sends] == ["11", "12"]
 
 
 async def test_judge_mode_flushes_at_max_batch(bridge_env, onebot):

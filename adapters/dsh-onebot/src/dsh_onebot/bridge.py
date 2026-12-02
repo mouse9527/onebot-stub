@@ -10,6 +10,7 @@ Policy:
   ``ignore`` — dropped;
   ``judge`` — batched per group (``BRIDGE_JUDGE_DEBOUNCE`` quiet seconds) and handed to her as one
   turn of their own, in which she decides herself whether to say something or answer ``[SILENT]``;
+  when she is @-ed or poked while a batch is pending, the batch still gets its own turn first;
 - a poke aimed at the bot counts as being addressed;
 - a reply of ``[SILENT]`` (or an empty reply) sends nothing;
 - the same OneBot event delivered twice (within ``BRIDGE_DEDUP_TTL``) is handled once;
@@ -195,7 +196,7 @@ class Bridge:
             else:
                 log.info("group %s: buffered un-@ message %s (no model call)", group_id, message_id)
             return
-        context = self._drain(group_id)
+        context = self._take_context(group_id, conn)
         prompt = build_group_prompt(group_id, context, who, text)
         self._dispatch(chat, prompt, conn, quote=message_id if self.settings.quote_in_group else None)
 
@@ -211,7 +212,7 @@ class Bridge:
                 gid = int(group_id)
                 if not self._group_allowed(gid):
                     return
-                prompt = build_group_prompt(gid, self._drain(gid), who, "", poke=True)
+                prompt = build_group_prompt(gid, self._take_context(gid, conn), who, "", poke=True)
                 self._dispatch(Chat("group", gid), prompt, conn, quote=None)
             else:
                 uid = int(event.get("user_id") or 0)
@@ -226,6 +227,18 @@ class Bridge:
                     buf.clear()
                     buf.extend(kept)
                     log.info("group %s: recalled message %s removed from pending context", gid, mid)
+
+    def _take_context(self, group_id: int, conn: Connection | None) -> list[ContextLine]:
+        """Un-@ lines to show as background of an addressed turn.
+
+        In ``judge`` mode a pending batch is handed to her as its own turn first (queued ahead of the
+        addressed turn on the same Session), so she still decides on those messages one by one and
+        her answer quotes the message it answers; the addressed turn then carries no background.
+        """
+        if self.settings.group_unmentioned == "judge":
+            self._flush_judge(group_id, conn)
+            return []
+        return self._drain(group_id)
 
     def _drain(self, group_id: int) -> list[ContextLine]:
         timer = self._judge_timers.pop(group_id, None)
