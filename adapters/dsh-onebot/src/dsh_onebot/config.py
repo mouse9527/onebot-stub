@@ -79,10 +79,25 @@ class Settings:
     run_timeout: float = 300.0
 
     # Bridge policy.
-    group_unmentioned: str = "context"  # context | ignore
+    group_unmentioned: str = "context"  # context | ignore | judge
     context_max: int = 30
     allowed_groups: set[int] | None = None
     quote_in_group: bool = True
+    # judge: un-@ group messages are batched per group and handed to her as one turn after this many
+    # quiet seconds (or once judge_max_batch are pending); she replies or answers [SILENT].
+    judge_debounce: float = 3.0
+    judge_max_batch: int = 20
+    # Outbound sends: an explicit OneBot failure (status=failed, e.g. retcode 1200) is retried this many
+    # times, send_retry_delay seconds apart (doubling); with no live connection a send waits up to
+    # send_wait seconds for the OneBot side to reconnect.
+    send_retries: int = 2
+    send_retry_delay: float = 2.0
+    send_wait: float = 60.0
+    # The same OneBot event delivered again within this many seconds is handled once.
+    dedup_ttl: float = 600.0
+    # Forward the reply of turns the bridge did not start (scheduled reminders, subagent results) to
+    # the chat their Session belongs to.
+    forward_unsolicited: bool = True
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -117,9 +132,22 @@ class Settings:
             s.run_timeout = float(env["DSH_RUN_TIMEOUT"])
 
         mode = (env.get("BRIDGE_GROUP_UNMENTIONED") or s.group_unmentioned).strip().lower()
-        if mode not in {"context", "ignore"}:
-            raise ValueError(f"BRIDGE_GROUP_UNMENTIONED must be context or ignore, got {mode!r}")
+        if mode not in {"context", "ignore", "judge"}:
+            raise ValueError(f"BRIDGE_GROUP_UNMENTIONED must be context, ignore or judge, got {mode!r}")
         s.group_unmentioned = mode
+        if env.get("BRIDGE_JUDGE_DEBOUNCE"):
+            s.judge_debounce = float(env["BRIDGE_JUDGE_DEBOUNCE"])
+        if env.get("BRIDGE_JUDGE_MAX_BATCH"):
+            s.judge_max_batch = max(1, int(env["BRIDGE_JUDGE_MAX_BATCH"]))
+        if env.get("BRIDGE_SEND_RETRIES"):
+            s.send_retries = max(0, int(env["BRIDGE_SEND_RETRIES"]))
+        if env.get("BRIDGE_SEND_RETRY_DELAY"):
+            s.send_retry_delay = float(env["BRIDGE_SEND_RETRY_DELAY"])
+        if env.get("BRIDGE_SEND_WAIT"):
+            s.send_wait = float(env["BRIDGE_SEND_WAIT"])
+        if env.get("BRIDGE_DEDUP_TTL"):
+            s.dedup_ttl = float(env["BRIDGE_DEDUP_TTL"])
+        s.forward_unsolicited = _bool(env.get("BRIDGE_FORWARD_UNSOLICITED"), True)
         if env.get("BRIDGE_CONTEXT_MAX"):
             s.context_max = int(env["BRIDGE_CONTEXT_MAX"])
         groups = _list(env.get("BRIDGE_ALLOWED_GROUPS"))

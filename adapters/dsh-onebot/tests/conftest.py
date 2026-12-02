@@ -21,6 +21,10 @@ class FakeBackend:
         self.ready = True
         self.calls: list[tuple[str, str]] = []
         self.delay = delay
+        self.listeners: list = []
+
+    def add_listener(self, listener) -> None:
+        self.listeners.append(listener)
 
     async def start(self) -> None:
         self.ready = True
@@ -35,11 +39,17 @@ class FakeBackend:
         last = text.strip().splitlines()[-1] if text.strip() else ""
         if "[SILENT-ME]" in text:
             return RunOutcome(session_id, "[SILENT]", "completed")
+        if "没有 @ 你" in text:  # judge prompt: speak only when named
+            named = any("大肥鱼" in line for line in text.split("---")[0].splitlines()[1:])
+            return RunOutcome(session_id, f"我在！{last[:10]}" if named else "[SILENT]", "completed")
         return RunOutcome(session_id, f"收到：{last[:20]}", "completed")
 
 
 def make_settings(**overrides) -> Settings:
     s = Settings.from_env({"ONEBOT_TOKEN": "tok", "DSH_HOME": "/tmp/dsh-test", "DSH_MODEL": "m"})
+    s.send_retry_delay = 0.05
+    s.send_wait = 1.0
+    s.judge_debounce = 0.1
     for k, v in overrides.items():
         setattr(s, k, v)
     return s
@@ -69,7 +79,9 @@ class FakeOneBot:
         self.ws = ws
         self.session = session
         self.actions: list[dict] = []
+        self.fail_sends = 0  # answer this many send_* actions with retcode 1200
         self.got_action = asyncio.Event()
+        self._rejected: set[int] = set()
         self._reader = asyncio.create_task(self._read())
         self._next_id = 5000
 
@@ -82,6 +94,13 @@ class FakeOneBot:
             action = frame.get("action")
             if action == "get_login_info":
                 data = {"user_id": SELF_ID, "nickname": "大肥鱼"}
+            elif action.startswith("send_") and self.fail_sends > 0:
+                self.fail_sends -= 1
+                self._rejected.add(len(self.actions) - 1)
+                await self.ws.send_str(json.dumps({"status": "failed", "retcode": 1200, "data": None,
+                                                   "message": "识别URL失败", "echo": frame.get("echo")}))
+                self.got_action.set()
+                continue
             else:
                 self._next_id += 1
                 data = {"message_id": self._next_id}
@@ -92,7 +111,12 @@ class FakeOneBot:
         await self.ws.send_str(json.dumps(frame, ensure_ascii=False))
 
     def sends(self) -> list[dict]:
-        return [a for a in self.actions if a.get("action", "").startswith("send_")]
+        """Send actions that were accepted (rejected attempts are in ``actions`` only)."""
+        return [a for i, a in enumerate(self.actions) if a.get("action", "").startswith("send_") and i not in self.rejected]
+
+    @property
+    def rejected(self) -> set[int]:
+        return self._rejected
 
     async def wait_sends(self, n: int, timeout: float = 3.0) -> list[dict]:
         async def until():

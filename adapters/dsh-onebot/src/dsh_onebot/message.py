@@ -122,6 +122,22 @@ def build_group_prompt(group_id: int, context: list[ContextLine], who: str, text
     return "\n".join(lines)
 
 
+#: Header line of a judge prompt (un-@ group messages handed to her to decide on).
+JUDGE_HEADER = "群里的新消息（没有 @ 你）："
+
+
+def build_judge_prompt(group_id: int, lines: list[ContextLine]) -> str:
+    """Prompt for un-@ group messages: she sees them and decides herself whether to speak."""
+    out = [f"[QQ 群 {group_id}] {JUDGE_HEADER}"]
+    out.extend(f"{c.who}: {c.text}" for c in lines)
+    out.append("---")
+    out.append(
+        "没有人 @ 你。你自己决定要不要接话：想说就直接回复要发到群里的话；"
+        f"不想说（多数时候都不必说），只回复 {SILENT_TOKEN}。"
+    )
+    return "\n".join(out)
+
+
 def build_private_prompt(who: str, text: str, *, poke: bool = False) -> str:
     if poke:
         return f"[QQ 私聊]\n{who} 戳了戳你。"

@@ -1,0 +1,19 @@
+# 第二阶段端到端：定时任务在桥 / dsh 停机期间到点，重启后补投递回原私聊（托管会话恢复）。
+# 第 1 段只跑 arm（建一个 40 秒后的提醒），随即删容器；等过了到点时间再起，跑第 2 段（restart-reminder-after.yaml）。
+name: dsh-onebot-e2e-restart-reminder
+bot: {self_id: 10000, nickname: 大肥鱼}
+message_format: array
+heartbeat_interval: 5s
+connection: {lifecycle: true, lifecycle_delay: 0s}
+
+world:
+  friends:
+    - {user_id: 20002, nickname: 小红}
+
+events:
+  - id: arm
+    kind: private_message
+    user_id: 20002
+    text: SCHEDULE-ME-40 四十秒后提醒我喝水
+    should_reply: true
+    at: 1s

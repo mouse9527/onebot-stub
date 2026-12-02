@@ -7,6 +7,7 @@ on:
       - ".github/workflows/dsh-onebot.yml"
       - "src/**"
       - "pyproject.toml"
+      - "scenarios/group-basics.yaml"
   push:
     branches: [main]
     paths:
@@ -50,7 +51,7 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -72,7 +73,7 @@ jobs:
           docker rm -f $(docker ps -aq) >/dev/null 2>&1 || true
       - name: Install the stub on the host
         run: python -m pip install -e "${GITHUB_WORKSPACE}"
-      - name: End-to-end (stub -> bridge + real dsh runtime -> fake model), then restart on the same DSH_HOME
+      - name: End-to-end (stub -> bridge + real dsh runtime -> fake model), restart on the same DSH_HOME, then phase 2
         env:
           WORK: ${{ runner.temp }}/e2e
         run: |
@@ -84,10 +85,9 @@ jobs:
         with:
           name: dsh-onebot-e2e
           path: |
-            ${{ runner.temp }}/e2e/out1
-            ${{ runner.temp }}/e2e/out2
+            ${{ runner.temp }}/e2e/out*
             ${{ runner.temp }}/e2e/*.log
-            ${{ runner.temp }}/e2e/llm.jsonl
+            ${{ runner.temp }}/e2e/llm*.jsonl
           if-no-files-found: warn
 
   image:

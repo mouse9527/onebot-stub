@@ -1,28 +1,44 @@
 """Routing between OneBot events and dsh Sessions.
 
-Phase 1 policy:
+Policy:
 - private messages and group messages that @ the bot each start one dsh turn on a per-chat
   Session (`qq-private-<user>` / `qq-group-<group>`), serialized per Session (a turn that exceeds
   ``DSH_RUN_TIMEOUT`` is dropped without a reply, and the backend returns only after that run has
   really stopped, so the next turn never overlaps it);
-- un-@ group messages never wake the model: with ``context`` they are buffered and handed to
-  the next addressed turn of that group as background, with ``ignore`` they are dropped;
+- un-@ group messages, by ``BRIDGE_GROUP_UNMENTIONED``:
+  ``context`` — buffered and handed to the next addressed turn of that group as background;
+  ``ignore`` — dropped;
+  ``judge`` — batched per group (``BRIDGE_JUDGE_DEBOUNCE`` quiet seconds) and handed to her as one
+  turn of their own, in which she decides herself whether to say something or answer ``[SILENT]``;
+  when she is @-ed or poked while a batch is pending, the batch still gets its own turn first;
 - a poke aimed at the bot counts as being addressed;
-- a reply of ``[SILENT]`` (or an empty reply) sends nothing.
+- a reply of ``[SILENT]`` (or an empty reply) sends nothing;
+- the same OneBot event delivered twice (within ``BRIDGE_DEDUP_TTL``) is handled once;
+- a send the OneBot side rejects (``status: failed``, e.g. retcode 1200) is retried
+  ``BRIDGE_SEND_RETRIES`` times; a send without answer (timeout) is never resent;
+- turns the bridge did not start — a scheduled reminder, a finished background subagent — are
+  followed through the runtime's session events, and their reply is sent to the chat of their
+  Session (see activity.py).
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
-from collections import deque
+import re
+import time
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 
+from .activity import TurnTracker, Unsolicited
 from .backend import Backend
 from .config import Settings
 from .message import (
     ContextLine,
     build_group_prompt,
+    build_judge_prompt,
     build_private_prompt,
     is_silent,
     mentions,
@@ -34,6 +50,11 @@ from .onebot import ActionError, Connection, OneBotServer
 
 log = logging.getLogger("dsh_onebot.bridge")
 
+_SESSION_ID = re.compile(r"^qq-(group|private)-(\d+)$")
+
+#: Upper bound on remembered event keys (deduplication).
+DEDUP_MAX = 4096
+
 
 @dataclass(frozen=True)
 class Chat:
@@ -43,6 +64,25 @@ class Chat:
     @property
     def session_id(self) -> str:
         return f"qq-{self.kind}-{self.id}"
+
+    @classmethod
+    def from_session_id(cls, session_id: str) -> Chat | None:
+        m = _SESSION_ID.match(session_id)
+        return cls(m.group(1), int(m.group(2))) if m else None
+
+
+def event_key(event: dict) -> str:
+    """Identity of one OneBot event delivery, used to drop redeliveries of the same event.
+
+    Messages are identified by type, id, sender and time (a stub or NapCat restart can reuse
+    message ids, but not with the same time); everything else by its whole frame.
+    """
+    if event.get("post_type") == "message" and event.get("message_id") is not None:
+        parts = ("message", event.get("message_type"), event.get("group_id"), event.get("user_id"),
+                 event.get("message_id"), event.get("time"))
+        return json.dumps(parts, ensure_ascii=False, default=str)
+    blob = json.dumps(event, ensure_ascii=False, sort_keys=True, default=str)
+    return "frame:" + hashlib.sha256(blob.encode()).hexdigest()
 
 
 class Bridge:
@@ -59,9 +99,22 @@ class Bridge:
             ready=lambda: bool(backend.ready),
         )
         self._buffers: dict[int, deque[ContextLine]] = {}
+        self._judge_timers: dict[int, asyncio.TimerHandle] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._tasks: set[asyncio.Task] = set()
+        self._seen: OrderedDict[str, float] = OrderedDict()
+        self._turns = TurnTracker()
         self.sent: list[dict] = []  # for tests / diagnostics
+        self.duplicates = 0
+        self.forwarded: list[Unsolicited] = []
+
+    def attach_runtime_events(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Follow the runtime's session events (delivered on a backend thread) on ``loop``."""
+
+        def listener(method: str, payload: dict) -> None:
+            loop.call_soon_threadsafe(self.on_runtime_event, method, payload)
+
+        self.backend.add_listener(listener)
 
     # ------------------------------------------------------------------ connection
 
@@ -81,13 +134,36 @@ class Bridge:
 
     # ------------------------------------------------------------------ events
 
+    def _duplicate(self, event: dict) -> bool:
+        if event.get("post_type") not in ("message", "notice"):
+            return False
+        now = time.monotonic()
+        ttl = self.settings.dedup_ttl
+        while self._seen:
+            _key, seen_at = next(iter(self._seen.items()))
+            if now - seen_at <= ttl and len(self._seen) < DEDUP_MAX:
+                break
+            self._seen.popitem(last=False)
+        key = event_key(event)
+        if key in self._seen:
+            return True
+        self._seen[key] = now
+        return False
+
     def handle_event(self, event: dict, conn: Connection) -> None:
+        if self._duplicate(event):
+            self.duplicates += 1
+            log.info("duplicate %s event dropped (message_id=%s)", event.get("post_type"), event.get("message_id"))
+            return
         post_type = event.get("post_type")
         if post_type == "message":
             self._on_message(event, conn)
         elif post_type == "notice":
             self._on_notice(event, conn)
-        # meta_event (heartbeat / lifecycle) and requests are ignored in phase 1.
+        # meta_event (heartbeat / lifecycle) and requests are ignored.
+
+    def _group_allowed(self, group_id: int) -> bool:
+        return self.settings.allowed_groups is None or group_id in self.settings.allowed_groups
 
     def _on_message(self, event: dict, conn: Connection) -> None:
         user_id = int(event.get("user_id") or 0)
@@ -104,19 +180,23 @@ class Bridge:
         if event.get("message_type") != "group":
             return
         group_id = int(event.get("group_id") or 0)
-        if self.settings.allowed_groups is not None and group_id not in self.settings.allowed_groups:
+        if not self._group_allowed(group_id):
             log.debug("group %s not allowed; ignoring", group_id)
             return
         chat = Chat("group", group_id)
         if not mentions(segments, self.self_id):
-            if self.settings.group_unmentioned == "context":
-                buf = self._buffers.setdefault(group_id, deque(maxlen=self.settings.context_max))
-                buf.append(ContextLine(str(message_id), who, text))
-                log.info("group %s: buffered un-@ message %s (no model call)", group_id, message_id)
-            else:
+            mode = self.settings.group_unmentioned
+            if mode == "ignore":
                 log.info("group %s: ignored un-@ message %s", group_id, message_id)
+                return
+            buf = self._buffers.setdefault(group_id, deque(maxlen=max(self.settings.context_max, 1)))
+            buf.append(ContextLine(str(message_id), who, text))
+            if mode == "judge":
+                self._arm_judge(group_id, conn)
+            else:
+                log.info("group %s: buffered un-@ message %s (no model call)", group_id, message_id)
             return
-        context = self._drain(group_id)
+        context = self._take_context(group_id, conn)
         prompt = build_group_prompt(group_id, context, who, text)
         self._dispatch(chat, prompt, conn, quote=message_id if self.settings.quote_in_group else None)
 
@@ -130,9 +210,9 @@ class Bridge:
             group_id = event.get("group_id")
             if group_id:
                 gid = int(group_id)
-                if self.settings.allowed_groups is not None and gid not in self.settings.allowed_groups:
+                if not self._group_allowed(gid):
                     return
-                prompt = build_group_prompt(gid, self._drain(gid), who, "", poke=True)
+                prompt = build_group_prompt(gid, self._take_context(gid, conn), who, "", poke=True)
                 self._dispatch(Chat("group", gid), prompt, conn, quote=None)
             else:
                 uid = int(event.get("user_id") or 0)
@@ -146,9 +226,24 @@ class Bridge:
                 if len(kept) != len(buf):
                     buf.clear()
                     buf.extend(kept)
-                    log.info("group %s: recalled message %s removed from context", gid, mid)
+                    log.info("group %s: recalled message %s removed from pending context", gid, mid)
+
+    def _take_context(self, group_id: int, conn: Connection | None) -> list[ContextLine]:
+        """Un-@ lines to show as background of an addressed turn.
+
+        In ``judge`` mode a pending batch is handed to her as its own turn first (queued ahead of the
+        addressed turn on the same Session), so she still decides on those messages one by one and
+        her answer quotes the message it answers; the addressed turn then carries no background.
+        """
+        if self.settings.group_unmentioned == "judge":
+            self._flush_judge(group_id, conn)
+            return []
+        return self._drain(group_id)
 
     def _drain(self, group_id: int) -> list[ContextLine]:
+        timer = self._judge_timers.pop(group_id, None)
+        if timer is not None:
+            timer.cancel()
         buf = self._buffers.get(group_id)
         if not buf:
             return []
@@ -156,14 +251,40 @@ class Bridge:
         buf.clear()
         return lines
 
+    # ------------------------------------------------------------------ judge mode
+
+    def _arm_judge(self, group_id: int, conn: Connection | None) -> None:
+        buf = self._buffers.get(group_id) or ()
+        timer = self._judge_timers.pop(group_id, None)
+        if timer is not None:
+            timer.cancel()
+        if len(buf) >= self.settings.judge_max_batch:
+            self._flush_judge(group_id, conn)
+            return
+        loop = asyncio.get_running_loop()
+        self._judge_timers[group_id] = loop.call_later(self.settings.judge_debounce, self._flush_judge, group_id, conn)
+        log.info("group %s: un-@ message pending (%d); she decides after %.1fs of quiet",
+                 group_id, len(buf), self.settings.judge_debounce)
+
+    def _flush_judge(self, group_id: int, conn: Connection | None) -> None:
+        lines = self._drain(group_id)
+        if not lines:
+            return
+        quote = lines[-1].message_id if self.settings.quote_in_group else None
+        log.info("group %s: handing %d un-@ message(s) to her to decide", group_id, len(lines))
+        self._dispatch(Chat("group", group_id), build_judge_prompt(group_id, lines), conn, quote=quote)
+
     # ------------------------------------------------------------------ turns
 
-    def _dispatch(self, chat: Chat, prompt: str, conn: Connection, *, quote: object) -> None:
-        task = asyncio.ensure_future(self._turn(chat, prompt, conn, quote))
+    def _spawn(self, coro) -> None:
+        task = asyncio.ensure_future(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _turn(self, chat: Chat, prompt: str, conn: Connection, quote: object) -> None:
+    def _dispatch(self, chat: Chat, prompt: str, conn: Connection | None, *, quote: object) -> None:
+        self._spawn(self._turn(chat, prompt, conn, quote))
+
+    async def _turn(self, chat: Chat, prompt: str, conn: Connection | None, quote: object) -> None:
         lock = self._locks.setdefault(chat.session_id, asyncio.Lock())
         async with lock:
             try:
@@ -181,7 +302,49 @@ class Bridge:
             return
         await self._send(chat, reply, conn, quote)
 
-    async def _send(self, chat: Chat, text: str, conn: Connection, quote: object) -> None:
+    # ------------------------------------------------------------------ turns the bridge did not start
+
+    def on_runtime_event(self, method: str, payload: dict) -> None:
+        if method == "runtime.restarted":
+            self._turns.reset()
+            return
+        done = self._turns.feed(method, payload)
+        if done is not None:
+            self._on_unsolicited(done)
+
+    def _on_unsolicited(self, done: Unsolicited) -> None:
+        chat = Chat.from_session_id(done.session_id)
+        what = f"{done.session_id}: turn started by {'/'.join(done.triggers)} ({done.preview!r})"
+        if chat is None:
+            log.info("%s finished; not a chat Session, nothing to deliver", what)
+            return
+        if chat.kind == "group" and not self._group_allowed(chat.id):
+            log.info("%s finished; group not allowed, not delivered", what)
+            return
+        if is_silent(done.reply):
+            log.info("%s finished silent", what)
+            return
+        if not self.settings.forward_unsolicited:
+            log.info("%s finished; forwarding disabled (BRIDGE_FORWARD_UNSOLICITED=false)", what)
+            return
+        log.info("%s finished; delivering its reply to the chat", what)
+        self.forwarded.append(done)
+        self._spawn(self._send(chat, done.reply, None, None))
+
+    # ------------------------------------------------------------------ sending
+
+    async def _live_connection(self, fallback: Connection | None) -> Connection | None:
+        """The current OneBot connection, waiting up to ``send_wait`` seconds for a reconnect."""
+        deadline = time.monotonic() + self.settings.send_wait
+        while True:
+            live = self.server.connection or fallback
+            if live is not None and not live.closed:
+                return live
+            if time.monotonic() >= deadline:
+                return None
+            await asyncio.sleep(0.5)
+
+    async def _send(self, chat: Chat, text: str, conn: Connection | None, quote: object) -> bool:
         message: list[dict] = []
         if quote is not None:
             message.append({"type": "reply", "data": {"id": str(quote)}})
@@ -190,18 +353,34 @@ class Bridge:
             action, params = "send_group_msg", {"group_id": chat.id, "message": message}
         else:
             action, params = "send_private_msg", {"user_id": chat.id, "message": message}
-        live = self.server.connection or conn
-        if live.closed:
-            log.error("%s: no live OneBot connection; reply dropped", chat.session_id)
-            return
-        try:
-            await live.call(action, params, timeout=self.settings.action_timeout)
-        except ActionError as exc:
-            log.error("%s: %s failed: %s", chat.session_id, action, exc)
-            return
-        self.sent.append({"action": action, **params})
-        log.info("%s: replied (%d chars)", chat.session_id, len(text))
+        attempts = self.settings.send_retries + 1
+        delay = self.settings.send_retry_delay
+        for attempt in range(1, attempts + 1):
+            live = await self._live_connection(conn)
+            if live is None:
+                log.error("%s: no live OneBot connection within %.0fs; reply dropped",
+                          chat.session_id, self.settings.send_wait)
+                return False
+            try:
+                await live.call(action, params, timeout=self.settings.action_timeout)
+            except ActionError as exc:
+                if not exc.retryable:
+                    log.error("%s: %s %s; not resent (it may have been published)", chat.session_id, action, exc)
+                    return False
+                if attempt == attempts:
+                    log.error("%s: %s failed after %d attempt(s): %s; reply dropped", chat.session_id, action, attempt, exc)
+                    return False
+                log.warning("%s: %s failed (%s); retry %d/%d in %.1fs", chat.session_id, action, exc,
+                            attempt, attempts - 1, delay)
+                conn = None  # a reconnect replaces the connection
+                await asyncio.sleep(delay)
+                delay *= 2
+                continue
+            self.sent.append({"action": action, **params})
+            log.info("%s: replied (%d chars%s)", chat.session_id, len(text), f", attempt {attempt}" if attempt > 1 else "")
+            return True
+        return False
 
     async def drain_tasks(self) -> None:
-        if self._tasks:
+        while self._tasks:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
