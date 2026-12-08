@@ -157,6 +157,7 @@ class Metrics:
             "fallbacks_total": "Fallback replies sent after an addressed turn failed twice.",
             "unsolicited_total": "Turns the bridge did not start (reminders, subagents) by result.",
             "shadow_records_total": "Shadow-mode records written, by decision.",
+            "clock_calls_total": "Calls of her read-only clock tool (mcp__clock__now).",
         }
         for name in sorted(by_name):
             family(name, "counter", helps.get(name, name), by_name[name])

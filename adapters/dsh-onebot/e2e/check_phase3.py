@@ -11,8 +11,9 @@ Usage:
   stays down is answered with the fallback text; dsh retried the requests itself first; the failures show
   in /metrics and as WARNING log lines;
 - shadow: nothing was sent to the stub, the shadow log holds her decisions (speak and silent), and she was
-  offered no tool that outlives the turn: no MCP tool at all (DSH_PATCHES with the persona / memory servers
-  is not loaded) and no schedule_create; asked to edit her persona she could not.
+  offered no tool that outlives the turn: no MCP tool except the read-only clock (DSH_PATCHES with the
+  persona / memory servers is not loaded) and no schedule_create; asked to edit her persona she could not;
+  asked for a reminder she could still read the time through mcp__clock__now (M-663).
 Exit 1 on failure; appends a markdown summary to $GITHUB_STEP_SUMMARY when set.
 """
 
@@ -134,17 +135,26 @@ def main() -> int:
         if args.llm_log:
             requests = [json.loads(line) for line in Path(args.llm_log).read_text(encoding="utf-8").splitlines() if line.strip()]
             tools = sorted({t for r in requests for t in r.get("tools") or [] if t})
-            writable = [t for t in tools if t.startswith("mcp__") or t.endswith("schedule_create") or "my_persona" in t]
+            clock_tool = "mcp__clock__now"  # read only (M-663): offered in shadow mode on purpose
+            writable = [t for t in tools if t != clock_tool
+                        and (t.startswith("mcp__") or t.endswith("schedule_create") or "my_persona" in t)]
             notes.append(f"tools offered in shadow mode ({len(tools)}): {', '.join(f'`{t}`' for t in tools) or '(none)'}")
             if not requests:
                 failures.append("no model requests in shadow mode")
             if writable:
                 failures.append(f"shadow mode offered tools that outlive the turn: {writable}")
-            if any(r.get("tool_call") for r in requests):
-                failures.append("the model called a tool in shadow mode (expected none to be available)")
+            if clock_tool not in tools:
+                failures.append("the read-only clock tool was not offered in shadow mode")
+            others = [r["tool_call"]["name"] for r in requests if r.get("tool_call") and r["tool_call"]["name"] != clock_tool]
+            if others:
+                failures.append(f"the model called a tool other than the clock in shadow mode: {others}")
         drafts = [r.get("draft") or "" for r in shadow]
         if not any("NO-EDIT-TOOL" in d for d in drafts):
             failures.append("the persona-edit probe did not reach her in shadow mode (no NO-EDIT-TOOL draft)")
+        now_drafts = [d for d in drafts if d.startswith("NOW-IS ")]
+        notes.append(f"clock probe drafts: {now_drafts}")
+        if len(now_drafts) != 1 or not re.search(r"T\d{2}:\d{2}:\d{2}\+08:00$", now_drafts[0]):
+            failures.append("in shadow mode she could not read the time through the clock tool (no NOW-IS draft)")
 
     lines = [f"### dsh e2e M-656 — {args.mode}", "", *[f"- {n}" for n in notes], "",
              "**PASS**" if not failures else "**FAIL**\n\n" + "\n".join(f"- {f}" for f in failures), ""]

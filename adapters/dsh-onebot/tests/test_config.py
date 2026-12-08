@@ -57,6 +57,25 @@ def test_patch_rows_litellm_route(tmp_path):
     assert json.loads(path.read_text(encoding="utf-8")) == rows
 
 
+CLOCK_ROW = {"insert": [{"id": "mcp-clock", "name": "@deepseek-ai/dsh-mcp-client", "config": {
+    "serverName": "clock", "transport": "streamable-http", "url": "http://127.0.0.1:6701/mcp", "startupTimeoutMs": 30000}}]}
+
+
 def test_no_route_without_base_url():
     rows = Settings.from_env(env(DSH_DISABLED_ROWS="")).patch_rows()
-    assert rows == [{"id": "agent-default-model", "config": {"provider": "litellm", "model": "poc-model"}}]
+    assert rows == [{"id": "agent-default-model", "config": {"provider": "litellm", "model": "poc-model"}}, CLOCK_ROW]
+
+
+def test_clock_tool_row():
+    # M-663: on by default, and kept in shadow mode (it only reads the clock)
+    s = Settings.from_env(env())
+    assert (s.clock, s.clock_host, s.clock_port, s.clock_time_zone) == (True, "127.0.0.1", 6701, "Asia/Shanghai")
+    assert CLOCK_ROW in s.patch_rows()
+    assert CLOCK_ROW in Settings.from_env(env(BRIDGE_SHADOW="1")).patch_rows()
+    # dsh's own time-context row is left alone (default refresh interval)
+    assert not [r for r in s.patch_rows() if r.get("id") == "time-context"]
+    assert not [r for r in Settings.from_env(env(BRIDGE_CLOCK="false")).patch_rows() if "insert" in r]
+    s = Settings.from_env(env(BRIDGE_CLOCK_LISTEN="0.0.0.0:7001", BRIDGE_CLOCK_TIME_ZONE="UTC"))
+    assert (s.clock_url(), s.clock_time_zone) == ("http://127.0.0.1:7001/mcp", "UTC")
+    with pytest.raises(ValueError, match="BRIDGE_CLOCK_TIME_ZONE"):
+        Settings.from_env(env(BRIDGE_CLOCK_TIME_ZONE="Mars/Olympus"))

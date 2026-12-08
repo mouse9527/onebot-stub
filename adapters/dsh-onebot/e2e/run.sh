@@ -4,6 +4,7 @@
 # Phase 2 (same /data, BRIDGE_GROUP_UNMENTIONED=judge): group-basics with her judging un-@ messages,
 # reminders delivered back to their chat, a duplicated event, a rejected send, and a reminder that
 # falls due while everything is down.
+# M-663: "remind me in two minutes" seconds after the previous turn: she asks the clock tool for the time.
 # M-656 (dsh 0.2.3-alpha.3): an @ whose model requests fail until the bridge's delayed retry, an @ whose
 # model route stays down (fallback text), the edit_my_persona MCP handshake, /metrics, and shadow mode.
 #
@@ -16,7 +17,7 @@ ROOT=$(cd "$HERE/../../.." && pwd)
 WORK=${WORK:-$(mktemp -d)}
 DATA="$WORK/data"
 export DSH_ONEBOT_TOKEN=e2e-token
-mkdir -p "$DATA" "$WORK/out1" "$WORK/out2" "$WORK/out3" "$WORK/out4" "$WORK/out5" "$WORK/out6" "$WORK/out7" "$WORK/out8" "$WORK/out9"
+mkdir -p "$DATA" "$WORK/out1" "$WORK/out2" "$WORK/out3" "$WORK/out4" "$WORK/out5" "$WORK/out6" "$WORK/out7" "$WORK/out8" "$WORK/out9" "$WORK/out10"
 chmod 0777 "$DATA"   # the container runs as uid 10001
 
 python "$HERE/fake_llm.py" --port 4000 --log "$WORK/llm.jsonl" >"$WORK/fake-llm.log" 2>&1 &
@@ -131,6 +132,20 @@ check2 --mode restart --scenario "$HERE/restart-reminder-after.yaml" --report "$
   --llm-log "$WORK/llm.jsonl"
 docker logs dsh-onebot >"$WORK/bridge-5.log" 2>&1 || true
 grep "delivering its reply\|resumed session\|no live OneBot" "$WORK/bridge-5.log" || true
+
+echo "=== M-663: remind me in two minutes right after the previous turn (clock tool mcp__clock__now) ==="
+: >"$WORK/llm.jsonl"
+# The reminder is due 120 s after the clock tool's answer; linger long enough to see it arrive.
+run_stub "$WORK/out10" "$HERE/clock.yaml" --linger 170s --window 240s || status=1
+check2 --mode clock --scenario "$HERE/clock.yaml" --report "$WORK/out10/report.json" --llm-log "$WORK/llm.jsonl"
+docker logs dsh-onebot >"$WORK/bridge-5b.log" 2>&1 || true
+if grep -q "clock: now() ->" "$WORK/bridge-5b.log"; then
+  grep "clock tool (MCP) listening\|clock: now() ->\|delivering its reply" "$WORK/bridge-5b.log"
+else
+  echo "FAIL: the bridge did not log a clock tool call"; status=1
+fi
+curl -fsS http://127.0.0.1:6700/metrics | grep '^dsh_onebot_clock_calls_total' || { echo "FAIL: clock_calls_total missing"; status=1; }
+cp "$WORK/llm.jsonl" "$WORK/llm-clock.jsonl"
 
 # ------------------------------------------------------------------------------------------ M-656
 check3() { python "$HERE/check_phase3.py" "$@" || status=1; }

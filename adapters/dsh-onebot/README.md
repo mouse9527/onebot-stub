@@ -61,7 +61,7 @@ dsh 自己先按 `llm-retry` 重试模型请求（`llm-pi-ai` 路由没配 `retr
 
 **影子模式不留持久改动**（审查第 2 条）：影子期间她能用的工具只能是只读的，或者写到隔离的目标。
 
-- `DSH_PATCHES` **不加载**（部署方的 MCP 行就在这里：`edit_my_persona` 人设边车和记忆的 `memory_add` / `memory_update`），启动时记一条 WARNING `shadow mode: DSH_PATCHES not loaded (…)`。所以默认影子轮**没有任何 MCP 工具**：改不了人设，也读写不了记忆。
+- `DSH_PATCHES` **不加载**（部署方的 MCP 行就在这里：`edit_my_persona` 人设边车和记忆的 `memory_add` / `memory_update`），启动时记一条 WARNING `shadow mode: DSH_PATCHES not loaded (…)`。所以默认影子轮除了只读的取时间工具 `mcp__clock__now`（在生成的 patch 里，见下「取时间工具」）**没有别的 MCP 工具**：改不了人设，也读写不了记忆。
 - 需要给影子轮挂工具时用 `BRIDGE_SHADOW_PATCHES`（替代 `DSH_PATCHES`），里面**只能**放只读工具或隔离的写入目标（例如指向人设仓库副本的边车、独立的记忆实例）。这由部署方保证，适配器不检查 patch 内容。
 - 额外关掉 `tool-schedule`（`SHADOW_DISABLED_ROWS`）：影子期间设的提醒会在影子结束后真的触发。子 agent、todo、goal 只影响本会话，保留。
 - 人设仍按 `DSH_PERSONA_FILE` 只读地进 system prompt，所以影子轮的口吻和正常一致；少了记忆检索，草稿可能比正式模式少一些「记得的事」，打分时考虑这一点。
@@ -83,6 +83,7 @@ dsh 自己先按 `llm-retry` 重试模型请求（`llm-pi-ai` 路由没配 `retr
 | `dsh_onebot_turns_total{kind,outcome}` | counter | 每轮结果：`replied` / `silent` / `error` / `failed` / `timeout`（重试那一次另计一轮） |
 | `dsh_onebot_fail_retries_total{result}`、`dsh_onebot_fallbacks_total` | counter | 延迟重试的结果、兜底句次数 |
 | `dsh_onebot_sends_total{result}` | counter | 发送：`ok` / `failed`（明确被拒且重试用完）/ `unknown`（超时没回执）/ `no_connection` |
+| `dsh_onebot_clock_calls_total` | counter | 取时间工具 `mcp__clock__now` 被调用的次数 |
 | `dsh_onebot_events_total{post_type,kind}`、`dsh_onebot_duplicates_total`、`dsh_onebot_unsolicited_total{result}`、`dsh_onebot_shadow_records_total{decision}` | counter | 收到的事件、去重丢掉的、非桥发起的轮、影子记录 |
 | `dsh_onebot_dsh_ready`、`dsh_onebot_onebot_connected`、`dsh_onebot_info{version,sdk,runtime,shadow,group_unmentioned}` | gauge | 状态与版本 |
 
@@ -108,6 +109,23 @@ dsh 的 IM 子系统（`@deepseek-ai/dsh-im` / `dsh-im-bundle`，带 `inject`、
 - 桥的提示词和定时提醒被同一轮消费时（提醒恰好在桥的一轮开始前到达），这一轮算桥的，只回一条。
 - 桥的一轮结束后、同一 Session 紧接着跑的提醒轮由转发路径单独发；桥自己只回它那一轮的回复（不会把提醒的回复当成自己的）。
 - 定时提醒文本对她可见的是 dsh 固定的 `[SCHEDULE REMINDER] …` 框架加上她当时写的 `prompt`；她要在回复里写清楚提醒的是谁。
+
+## 取时间工具（M-663）
+
+dsh 只靠 `time-context` 行告诉模型现在几点：每个模型步骤前追加一条时间读数，但距本会话上一条读数不到 10 分钟（`refreshIntervalMs` 默认 600000）就不给。群聊一密，大多数轮次她都不知道现在几点，「两分钟后提醒我」就建不起来。dsh 0.2.3-alpha.3 没有现成的取时间工具，SDK 也不能注册客户端工具，所以适配器自己提供一个：
+
+- 一个只读的 MCP 服务器（Streamable HTTP，只回 JSON，不开 SSE、不建会话），监听 `BRIDGE_CLOCK_LISTEN`（默认 `127.0.0.1:6701`，只在 Pod 内回环上）的 `/mcp`，在 dsh 启动前起好；
+- 一个工具 `now`，在 dsh 里叫 `mcp__clock__now`，没有参数，返回 `BRIDGE_CLOCK_TIME_ZONE`（默认 `Asia/Shanghai`）的当前时间，例如：
+
+  ```
+  现在是 2026-12-08（星期二）18:00:05，Asia/Shanghai（UTC+08:00）。
+  {"now": "2026-12-08T18:00:05+08:00", "date": "2026-12-08", "time": "18:00:05", "weekday": "星期二", "time_zone": "Asia/Shanghai", "utc_offset": "+08:00", "unix": 1796724005}
+  ```
+- 服务器的 `instructions`（dsh 原样加进系统提示，不改人设文件）：「需要知道现在几点时先调用它」，比如「X 分钟后提醒我」「几点提醒我」、问今天几号星期几；按它返回的时间算，不要猜，也不要让对方报时间；
+- 生成的 patch 里 `insert` 一条 `@deepseek-ai/dsh-mcp-client` 行（`serverName: clock`）。它不在 `DSH_PATCHES` 里，所以**影子模式也有**（只读，不会留下任何改动）；
+- `dsh_onebot_clock_calls_total` 记调用次数，日志 `clock: now() -> <时间>`。
+
+`time-context` 行保持 dsh 默认，不改。e2e 的 `e2e/clock.yaml` 在上一轮回复后约 2 秒请求「两分钟后提醒我」，断言她调用了 `mcp__clock__now`、`schedule_create` 的到点时间 = 工具返回的时间 + 120 秒、提醒回到原私聊；影子 e2e 断言这个工具在影子模式下也能用。关掉：`BRIDGE_CLOCK=false`。
 
 ## 配置（环境变量）
 
@@ -144,6 +162,9 @@ dsh 的 IM 子系统（`@deepseek-ai/dsh-im` / `dsh-im-bundle`，带 `inject`、
 | `BRIDGE_SHADOW_LOG` | `$DSH_HOME/bridge/shadow.jsonl` | 影子日志路径 |
 | `BRIDGE_SHADOW_PATCHES` | —（无） | 影子模式下**代替** `DSH_PATCHES` 加载的 patch，只能含只读工具或隔离的写入目标 |
 | `BRIDGE_STALL_AFTER` | `600` | `dsh_onebot_chat_stalled` 的阈值（秒） |
+| `BRIDGE_CLOCK` | `true` | 是否给她取时间工具 `mcp__clock__now`（见上「取时间工具」） |
+| `BRIDGE_CLOCK_LISTEN` | `127.0.0.1:6701` | 取时间工具的 MCP 监听地址（只给同 Pod 的 dsh 用，不进 Service） |
+| `BRIDGE_CLOCK_TIME_ZONE` | `Asia/Shanghai` | 取时间工具返回的时区（IANA 名，非法值启动即报错） |
 | `DSH_TELEMETRY_DISABLED` | `1` | 关遥测（适配器也会补上） |
 | `TZ` | `Asia/Shanghai`（镜像） | dsh 每轮按进程时区记录时间 |
 
@@ -180,6 +201,10 @@ e2e 把实际交给模型的工具列表打在 Step Summary 里，并对照黑�
 - {id: tool-bash, disabled: true}
 - {id: tool-fs, disabled: true}
 # ……其余关掉的行
+- insert:                    # 取时间工具（M-663）；BRIDGE_CLOCK=false 时不生成
+    - id: mcp-clock
+      name: '@deepseek-ai/dsh-mcp-client'
+      config: {serverName: clock, transport: streamable-http, url: http://127.0.0.1:6701/mcp, startupTimeoutMs: 30000}
 - id: system-prompt          # 仅当设置了 DSH_PERSONA_FILE
   config: {personaPrefix: "<人设文件内容>"}
 ```

@@ -5,6 +5,10 @@ The current turn's input is every user message after the last assistant message.
 - a ``[SCHEDULE REMINDER`` delivery → ``REMINDER-FIRED <reminder prompt>``;
 - ``SCHEDULE-ME-<n>`` → a ``schedule_create`` tool call for a one-time reminder ``n`` seconds from
   now on this Session; after the tool result → ``SCHEDULED <n>s``;
+- ``NEEDS-CLOCK-<n>`` → like a real model asked "remind me in n seconds" that does not know the time:
+  it calls the clock tool (``mcp__clock__now``, M-663), then ``schedule_create`` due ``n`` seconds after
+  the time that tool returned (``CLOCK-SCHEDULED <n>s`` after that result). Without ``schedule_create``
+  (shadow mode) it answers ``NOW-IS <time>``; without the clock tool ``NO-CLOCK``;
 - a judge prompt (un-@ group messages, ``没有 @ 你``) → speaks only when one of the new messages
   names ``大肥鱼``, otherwise ``[SILENT]``;
 - ``[SILENT-ME]`` → ``[SILENT]``;
@@ -17,8 +21,10 @@ The current turn's input is every user message after the last assistant message.
   after it), otherwise ``NO-EDIT-TOOL`` (shadow mode must not offer it);
 - anything else → ``好的，收到：<last line of the bridge prompt>``.
 
-Every request is appended to a JSONL log (model, roles, tool names, which output-cap field was
-used) so the job can assert on what dsh actually sent.
+dsh's own time readings (``time-context``) are not inputs and are left out of all of the above (one
+that follows a tool result must not hide that result); the log records them per step. Every request is
+appended to a JSONL log (model, roles, tool names, which output-cap field was used) so the job can
+assert on what dsh actually sent.
 
 Usage: python fake_llm.py --port 4000 --log requests.jsonl
 """
@@ -47,6 +53,52 @@ def _text(content) -> str:
 
 
 _SCHEDULE_ME = re.compile(r"SCHEDULE-ME-(\d+)")
+_NEEDS_CLOCK = re.compile(r"NEEDS-CLOCK-(\d+)")
+_ISO = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}")
+#: First line of a dsh time-context reading: ``Time sampled while preparing turn 3, step 1: <timestamp>``.
+_READING = re.compile(r"Time sampled while preparing turn \d+, step \d+: \S+")
+_READING_LINES = re.compile(
+    r"^\s*(Time sampled while preparing turn|Browser time zone for this request|Elapsed since the preceding).*$",
+    re.MULTILINE)
+
+
+def is_reading(message: dict) -> bool:
+    """Whether ``message`` is only a dsh time-context reading (possibly wrapped in tags)."""
+    if message.get("role") != "user":
+        return False
+    text = _text(message.get("content"))
+    if not _READING.search(text):
+        return False
+    return not re.sub(r"<[^>]*>", "", _READING_LINES.sub("", text)).strip()
+
+
+def readings(messages: list[dict]) -> list[str]:
+    """dsh time readings of the current step: after the last assistant message without tool calls."""
+    out: list[str] = []
+    for m in messages:
+        if m.get("role") == "assistant" and not m.get("tool_calls"):
+            out = []
+        elif m.get("role") == "user":
+            out.extend(r.group(0) for r in _READING.finditer(_text(m.get("content"))))
+    return out
+
+
+def last_tool_call(messages: list[dict]) -> str:
+    """Name of the tool whose result ends ``messages``."""
+    for m in reversed(messages):
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            return str((m["tool_calls"][-1].get("function") or {}).get("name") or "")
+    return ""
+
+
+def schedule_call(tool: str, due: datetime, title: str, prompt: str) -> dict:
+    due = due.astimezone(timezone.utc)
+    return {"name": tool, "arguments": {
+        "title": title,
+        "prompt": prompt,
+        "rrule": f"DTSTART:{due:%Y%m%dT%H%M%S}Z\nRRULE:FREQ=DAILY;COUNT=1",
+        "target": "this_session",
+    }}
 _REMINDER_PROMPT = re.compile(r'reminder_prompt(?:_json)?"?\s*[:=]\s*"((?:[^"\\]|\\.)*)"')
 
 
@@ -89,8 +141,23 @@ def _judge(text: str) -> str:
 def reply_for(messages: list[dict], tools: list[str] | None = None) -> str | dict:
     """Text to answer with, or a dict describing one tool call."""
     tools = tools or []
+    messages = [m for m in messages if not is_reading(m)]
+    schedule_tool = next((t for t in tools if t and t.endswith("schedule_create")), None)
     if messages and messages[-1].get("role") == "tool":
         started = step_inputs(messages)
+        clock = next((m for t in started for m in [_NEEDS_CLOCK.search(t)] if m), None)
+        if clock:
+            called = last_tool_call(messages)
+            result = _text(messages[-1].get("content"))
+            if called.endswith("__now"):
+                found = _ISO.search(result)
+                if not found:
+                    return "NO-CLOCK 取时间工具没给出时间：" + " ".join(result.split())[:200]
+                if not schedule_tool:
+                    return f"NOW-IS {found.group(0)}"
+                due = datetime.fromisoformat(found.group(0)) + timedelta(seconds=int(clock.group(1)))
+                return schedule_call(schedule_tool, due, "提醒收衣服", "到点了，提醒对方收衣服（e2e clock）")
+            return f"CLOCK-SCHEDULED {clock.group(1)}s"
         if any("PERSONA-EDIT" in t for t in started):
             return "PERSONA-EDITED " + " ".join(_text(messages[-1].get("content")).split())[:400]
         if any("PERSONA-READ" in t for t in started):
@@ -112,16 +179,13 @@ def reply_for(messages: list[dict], tools: list[str] | None = None) -> str | dic
     persona_tool = next((t for t in tools if t and t.endswith("get_my_persona")), None)
     if "PERSONA-READ" in joined and persona_tool:
         return {"name": persona_tool, "arguments": {}}
+    if _NEEDS_CLOCK.search(joined):
+        now_tool = next((t for t in tools if t and t.endswith("__now")), None)
+        return {"name": now_tool, "arguments": {}} if now_tool else "NO-CLOCK 我这儿看不了表"
     found = _SCHEDULE_ME.search(joined)
-    tool = next((t for t in tools if t and t.endswith("schedule_create")), None)
-    if found and tool:
+    if found and schedule_tool:
         due = datetime.now(timezone.utc) + timedelta(seconds=int(found.group(1)))
-        return {"name": tool, "arguments": {
-            "title": "提醒喝水",
-            "prompt": "到点了，提醒对方喝水（e2e）",
-            "rrule": f"DTSTART:{due:%Y%m%dT%H%M%S}Z\nRRULE:FREQ=DAILY;COUNT=1",
-            "target": "this_session",
-        }}
+        return schedule_call(schedule_tool, due, "提醒喝水", "到点了，提醒对方喝水（e2e）")
     if "[SILENT-ME]" in joined:
         return "[SILENT]"
     prompt = bridge_prompt(inputs)
@@ -139,7 +203,7 @@ def unavailable(messages: list[dict]) -> bool:
     assistant answer, and it must not take down the later turns of that chat. The bridge's delayed retry
     is one prompt that repeats the message and adds the retry note.
     """
-    prompt = bridge_prompt(step_inputs(messages))
+    prompt = bridge_prompt(step_inputs([m for m in messages if not is_reading(m)]))
     if "LLM-DOWN" in prompt:
         return True
     return "LLM-FLAKY" in prompt and "这是重试" not in prompt
@@ -156,12 +220,14 @@ def build_app(log_path: Path) -> web.Application:
         body = await request.json()
         messages = body.get("messages") or []
         tools = [t.get("function", {}).get("name") for t in body.get("tools") or [] if isinstance(t, dict)]
+        inputs_only = [m for m in messages if not is_reading(m)]
         if unavailable(messages):
             entry = {"t": time.time(), "model": body.get("model"), "status": 503, "tools": tools,
                      "roles": [m.get("role") for m in messages], "has_bearer": auth.startswith("Bearer ") and len(auth) > 7,
                      "max_completion_tokens": body.get("max_completion_tokens"),
                      "user_texts": [_text(m.get("content")) for m in messages if m.get("role") == "user"],
-                     "turn_inputs": turn_inputs(messages), "reply": None, "tool_call": None}
+                     "turn_inputs": turn_inputs(inputs_only), "readings": readings(messages), "reply": None,
+                     "tool_call": None}
             with log_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
             return web.json_response({"error": {"message": "fake upstream unavailable", "type": "service_unavailable",
@@ -180,7 +246,11 @@ def build_app(log_path: Path) -> web.Application:
             "has_bearer": auth.startswith("Bearer ") and len(auth) > 7,
             "last_user": _text(next((m.get("content") for m in reversed(messages) if m.get("role") == "user"), "")),
             "user_texts": [_text(m.get("content")) for m in messages if m.get("role") == "user"],
-            "turn_inputs": turn_inputs(messages),
+            "turn_inputs": turn_inputs(inputs_only),
+            "readings": readings(messages),
+            "tool_result": (_text(inputs_only[-1].get("content"))[:600]
+                            if inputs_only and inputs_only[-1].get("role") == "tool" else None),
+            "tool_result_of": last_tool_call(inputs_only) if inputs_only and inputs_only[-1].get("role") == "tool" else None,
             "status": 200,
             "reply": text,
             "tool_call": call,

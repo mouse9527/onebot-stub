@@ -1,6 +1,6 @@
 """Assertions for the phase 2 e2e runs (bridge in judge mode, real dsh runtime, fake model).
 
-Usage: python check_phase2.py --mode basics|phase2|restart --scenario s.yaml --report out/report.json
+Usage: python check_phase2.py --mode basics|phase2|restart|clock --scenario s.yaml --report out/report.json
                               [--llm-log llm.jsonl] [--label text]
 Exit 1 on failure; appends a markdown summary to $GITHUB_STEP_SUMMARY when set.
 
@@ -10,7 +10,10 @@ Exit 1 on failure; appends a markdown summary to $GITHUB_STEP_SUMMARY when set.
 - phase2:  e2e/phase2.yaml — a reminder set in a private chat and one set in the group arrive back
            in that chat; the duplicated event is answered once; the rejected send is retried;
 - restart: e2e/restart-reminder-after.yaml — the reminder that fell due while the bridge and dsh
-           were down arrives in its private chat after the restart.
+           were down arrives in its private chat after the restart;
+- clock:   e2e/clock.yaml (M-663) — "remind me in two minutes" asked seconds after the previous turn
+           (inside dsh's 10-minute time-context interval): she calls the clock tool mcp__clock__now, the
+           reminder is created due 120 s after the time it returned, and it arrives in that private chat.
 """
 
 from __future__ import annotations
@@ -18,7 +21,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import yaml
@@ -30,7 +35,7 @@ def chat(value) -> tuple[str, int] | None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", required=True, choices=["basics", "phase2", "restart"])
+    ap.add_argument("--mode", required=True, choices=["basics", "phase2", "restart", "clock"])
     ap.add_argument("--scenario", required=True)
     ap.add_argument("--report", required=True)
     ap.add_argument("--llm-log")
@@ -88,6 +93,51 @@ def main() -> int:
         notes.append(f"RETRY-ME sends: {len(rejected)} rejected (retcode 1200), {len(accepted)} accepted")
         if not rejected or len(accepted) != 1 or accepted[0]["t"] < rejected[0]["t"] or accepted[0]["text"] != rejected[0]["text"]:
             failures.append("the rejected send was not retried exactly once with the same content")
+    elif args.mode == "clock":
+        where = ("private", 20003)
+        ok = [r for r in requests if r.get("status") == 200]
+        warm = [r for r in ok if any("CLOCK-WARMUP" in t for t in r.get("turn_inputs") or [])]
+        asks = [r for r in ok if any("NEEDS-CLOCK" in t for t in r.get("turn_inputs") or [])]
+        offered = sorted({t for r in ok for t in r.get("tools") or [] if t and t.endswith("__now")})
+        notes.append(f"clock tool offered: {offered or 'none'}")
+        if offered != ["mcp__clock__now"]:
+            failures.append(f"expected the clock tool mcp__clock__now to be offered, got {offered}")
+        if not warm or not asks:
+            failures.append(f"model requests missing (warm-up {len(warm)}, clock ask {len(asks)})")
+        else:
+            gap = asks[0]["t"] - warm[-1]["t"]
+            notes.append(f"clock ask reached the model {gap:.1f}s after the warm-up turn")
+            if gap >= 300:
+                failures.append(f"the clock ask came {gap:.0f}s after the previous turn; the scenario needs < 300 s")
+            notes.append(f"dsh time readings in that step (time-context, default interval): {asks[0].get('readings') or 'none'}")
+        now_calls = [r for r in ok if (r.get("tool_call") or {}).get("name", "").endswith("__now")]
+        notes.append(f"clock tool calls: {len(now_calls)}")
+        if len(now_calls) != 1:
+            failures.append(f"expected one call of the clock tool, got {len(now_calls)}")
+        after_now = [r for r in ok if (r.get("tool_result_of") or "").endswith("__now")]
+        result = after_now[0].get("tool_result") or "" if after_now else ""
+        notes.append(f"clock tool result: {' '.join(result.split())[:200]!r}")
+        stamp = re.search(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00", result)
+        if not stamp or "Asia/Shanghai" not in result:
+            failures.append("the clock tool did not return an Asia/Shanghai time")
+        schedules = [r for r in after_now if (r.get("tool_call") or {}).get("name", "").endswith("schedule_create")]
+        if len(schedules) != 1:
+            failures.append(f"expected one schedule_create right after the clock tool, got {len(schedules)}")
+        elif stamp:
+            rrule = schedules[0]["tool_call"]["arguments"]["rrule"]
+            due = datetime.strptime(rrule.split("\n")[0], "DTSTART:%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+            want = datetime.fromisoformat(stamp.group(0)) + timedelta(seconds=120)
+            notes.append(f"reminder due {due.isoformat()} (clock tool time + 120 s = {want.astimezone(timezone.utc).isoformat()})")
+            if due != want:
+                failures.append("the reminder is not due 120 s after the time the clock tool returned")
+        if sends_with("NO-CLOCK", where):
+            failures.append("she answered NO-CLOCK: she could not tell the time")
+        if len(sends_with("CLOCK-SCHEDULED", where, ok_only=True)) != 1:
+            failures.append("no CLOCK-SCHEDULED reply in the private chat (the reminder was not created)")
+        reminders = sends_with("REMINDER-FIRED", where, ok_only=True)
+        notes.append(f"reminders delivered: {len(reminders)}")
+        if len(reminders) != 1:
+            failures.append(f"expected the two-minute reminder once in private 20003, got {len(reminders)}")
     else:
         reminders = sends_with("REMINDER-FIRED", ("private", 20002), ok_only=True)
         notes.append(f"reminders delivered after the restart: {len(reminders)}")
