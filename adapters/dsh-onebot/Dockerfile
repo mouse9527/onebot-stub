@@ -2,8 +2,8 @@
 #
 # The dsh runtime comes from the official Python runtime wheel (deepseek-harness-runtime-bin), which
 # packages the normal `dsh` CLI and its closed Node dependency tree as one native executable, so no
-# system Node.js is needed. Its version is pinned exactly through deepseek-harness-sdk==0.2.2rc2
-# (pyproject.toml) -> runtime 0.2.2rc2 = tag dsh-v0.2.2-rc.2.
+# system Node.js is needed. Its version is pinned exactly through deepseek-harness-sdk==0.2.3a3
+# (pyproject.toml) -> runtime 0.2.3a3 = tag dsh-v0.2.3-alpha.3 (841f76d).
 #
 # Runs as uid 10001 and works with readOnlyRootFilesystem: the only writable paths are
 # $DSH_HOME=/data (persistent volume) and /tmp (emptyDir).

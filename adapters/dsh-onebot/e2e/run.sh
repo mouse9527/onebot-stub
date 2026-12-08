@@ -4,6 +4,8 @@
 # Phase 2 (same /data, BRIDGE_GROUP_UNMENTIONED=judge): group-basics with her judging un-@ messages,
 # reminders delivered back to their chat, a duplicated event, a rejected send, and a reminder that
 # falls due while everything is down.
+# M-656 (dsh 0.2.3-alpha.3): an @ whose model requests fail until the bridge's delayed retry, an @ whose
+# model route stays down (fallback text), the edit_my_persona MCP handshake, /metrics, and shadow mode.
 #
 # Usage: e2e/run.sh <image>     (run from adapters/dsh-onebot; needs onebot-stub installed on the host)
 set -euo pipefail
@@ -14,12 +16,13 @@ ROOT=$(cd "$HERE/../../.." && pwd)
 WORK=${WORK:-$(mktemp -d)}
 DATA="$WORK/data"
 export DSH_ONEBOT_TOKEN=e2e-token
-mkdir -p "$DATA" "$WORK/out1" "$WORK/out2" "$WORK/out3" "$WORK/out4" "$WORK/out5" "$WORK/out6"
+mkdir -p "$DATA" "$WORK/out1" "$WORK/out2" "$WORK/out3" "$WORK/out4" "$WORK/out5" "$WORK/out6" "$WORK/out7" "$WORK/out8" "$WORK/out9"
 chmod 0777 "$DATA"   # the container runs as uid 10001
 
 python "$HERE/fake_llm.py" --port 4000 --log "$WORK/llm.jsonl" >"$WORK/fake-llm.log" 2>&1 &
 LLM_PID=$!
-trap 'kill $LLM_PID 2>/dev/null || true; docker rm -f dsh-onebot >/dev/null 2>&1 || true' EXIT
+PERSONA_PID=
+trap 'kill $LLM_PID $PERSONA_PID 2>/dev/null || true; docker rm -f dsh-onebot >/dev/null 2>&1 || true' EXIT
 
 start_bridge() {   # extra docker run arguments (e.g. -e VAR=value) are passed through
   docker run -d --name dsh-onebot --network host "$@" \
@@ -129,5 +132,74 @@ check2 --mode restart --scenario "$HERE/restart-reminder-after.yaml" --report "$
 docker logs dsh-onebot >"$WORK/bridge-5.log" 2>&1 || true
 grep "delivering its reply\|resumed session\|no live OneBot" "$WORK/bridge-5.log" || true
 
-for f in "$WORK"/bridge-*.log "$WORK"/fake-llm.log; do echo "=== $f"; tail -n 200 "$f"; done
+# ------------------------------------------------------------------------------------------ M-656
+check3() { python "$HERE/check_phase3.py" "$@" || status=1; }
+
+echo "=== M-656: @ failures (delayed retry, fallback), edit_my_persona MCP handshake, /metrics ==="
+docker rm -f dsh-onebot >/dev/null
+mkdir -p "$WORK/persona"
+# A committed persona to read back (and, in shadow mode, to compare before/after against a non-empty repo).
+(cd "$WORK/persona" && git init -q && printf '我是大肥鱼（e2e 种子人设）。\n' >SOUL.md && git add SOUL.md \
+  && git -c user.name=e2e -c user.email=e2e@example.invalid commit -qm "e2e seed persona")
+PERSONA_MCP_TOKEN=e2e-persona edit-my-persona --transport http --host 127.0.0.1 --port 8765 \
+  --repo-dir "$WORK/persona" >"$WORK/persona.log" 2>&1 &
+PERSONA_PID=$!
+for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8765/healthz >/dev/null 2>&1 && break; sleep 1; done
+# The same MCP row the ai-poc deployment appends through DSH_PATCHES (memory MCP left out).
+cat >"$WORK/mcp.patch.yml" <<'EOF'
+- insert:
+    - id: mcp-persona
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: persona
+        transport: streamable-http
+        url: http://127.0.0.1:8765/mcp
+        headers:
+          Authorization: !!js '`Bearer ${process.env.PERSONA_MCP_TOKEN}`'
+        startupTimeoutMs: 30000
+EOF
+chmod 0644 "$WORK/mcp.patch.yml"
+: >"$WORK/llm.jsonl"
+start_bridge "${PHASE2[@]}" -e BRIDGE_FAIL_RETRY_DELAY=2 -e PERSONA_MCP_TOKEN=e2e-persona \
+  -e DSH_PATCHES=/config/mcp.patch.yml -v "$WORK/mcp.patch.yml:/config/mcp.patch.yml:ro"
+run_stub "$WORK/out7" "$HERE/phase3.yaml" --linger 60s --window 120s || status=1
+curl -fsS http://127.0.0.1:6700/metrics >"$WORK/metrics-7.txt" || { echo "FAIL: /metrics"; status=1; }
+docker logs dsh-onebot >"$WORK/bridge-6.log" 2>&1 || true
+check3 --mode reliability --scenario "$HERE/phase3.yaml" --report "$WORK/out7/report.json" --llm-log "$WORK/llm.jsonl" \
+  --metrics "$WORK/metrics-7.txt" --bridge-log "$WORK/bridge-6.log"
+cp "$WORK/llm.jsonl" "$WORK/llm-phase3.jsonl"
+grep "finish=error\|trying once more\|fallback" "$WORK/bridge-6.log" || true
+
+echo "=== M-656: shadow mode (BRIDGE_SHADOW=1): nothing sent, decisions recorded, nothing persisted ==="
+docker rm -f dsh-onebot >/dev/null
+: >"$WORK/llm.jsonl"
+# Persona repository (the edit_my_persona sidecar's git repo) before the shadow runs: files + commits.
+persona_state() { (cd "$WORK/persona" && { git log --format=%H 2>/dev/null || true; \
+  find . -path ./.git -prune -o -type f -print0 | sort -z | xargs -0 -r sha256sum; }) | sha256sum | cut -d' ' -f1; }
+PERSONA_BEFORE=$(persona_state)
+# Same deployment-style MCP patch as the reliability run: shadow mode must not load it.
+start_bridge "${PHASE2[@]}" -e BRIDGE_SHADOW=1 -e PERSONA_MCP_TOKEN=e2e-persona \
+  -e DSH_PATCHES=/config/mcp.patch.yml -v "$WORK/mcp.patch.yml:/config/mcp.patch.yml:ro"
+# Every addressed event is "missed" by design here; check_phase3 reads the report instead of the exit code.
+run_stub "$WORK/out8" "$ROOT/scenarios/group-basics.yaml" --time-scale 0.5 || true
+run_stub "$WORK/out9" "$HERE/shadow-writes.yaml" --linger 40s || true
+curl -fsS http://127.0.0.1:6700/metrics >"$WORK/metrics-8.txt" || { echo "FAIL: /metrics"; status=1; }
+docker logs dsh-onebot >"$WORK/bridge-7.log" 2>&1 || true
+sudo cat "$DATA/bridge/shadow.jsonl" >"$WORK/shadow.jsonl" || true
+PERSONA_AFTER=$(persona_state)
+echo "persona state before/after the shadow runs: $PERSONA_BEFORE / $PERSONA_AFTER"
+if [ "$PERSONA_BEFORE" != "$PERSONA_AFTER" ]; then echo "FAIL: shadow mode changed the persona repository"; status=1; fi
+if ! grep -q "shadow mode: DSH_PATCHES not loaded" "$WORK/bridge-7.log"; then
+  echo "FAIL: the bridge did not report leaving DSH_PATCHES out in shadow mode"; status=1
+fi
+check3 --mode shadow --scenario "$ROOT/scenarios/group-basics.yaml" --report "$WORK/out8/report.json" \
+  --report "$WORK/out9/report.json" --shadow-log "$WORK/shadow.jsonl" --metrics "$WORK/metrics-8.txt" \
+  --llm-log "$WORK/llm.jsonl"
+cp "$WORK/llm.jsonl" "$WORK/llm-shadow.jsonl"
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  { echo '### /metrics after the failure run (dsh_onebot_chat_*, *_total)'; echo '```';
+    grep -E '^dsh_onebot_(info|chat_|fallbacks|fail_retries|turns)' "$WORK/metrics-7.txt" || true; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+fi
+
+for f in "$WORK"/bridge-*.log "$WORK"/fake-llm.log "$WORK"/persona.log; do echo "=== $f"; tail -n 200 "$f"; done
 exit $status

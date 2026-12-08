@@ -8,6 +8,8 @@ on:
       - "src/**"
       - "pyproject.toml"
       - "scenarios/group-basics.yaml"
+      - "scenarios/send-fails.yaml"
+      - "tools/edit-my-persona/**"
   push:
     branches: [main]
     paths:
@@ -71,8 +73,10 @@ jobs:
           docker run --rm --entrypoint python dsh-onebot:ci -c "import importlib.metadata as m; print('sdk', m.version('deepseek-harness-sdk'), 'runtime', m.version('deepseek-harness-runtime-bin'))"
           timeout 60 docker run --rm --read-only --tmpfs /tmp --entrypoint sh -e DSH_HOME=/tmp/h dsh-onebot:ci -c 'mkdir -p /tmp/h && dsh --version </dev/null' || echo "dsh --version did not finish (ignored)"
           docker rm -f $(docker ps -aq) >/dev/null 2>&1 || true
-      - name: Install the stub on the host
-        run: python -m pip install -e "${GITHUB_WORKSPACE}"
+      - name: Install the stub and edit-my-persona on the host
+        run: |
+          python -m pip install -e "${GITHUB_WORKSPACE}"
+          python -m pip install "${GITHUB_WORKSPACE}/tools/edit-my-persona"
       - name: End-to-end (stub -> bridge + real dsh runtime -> fake model), restart on the same DSH_HOME, then phase 2
         env:
           WORK: ${{ runner.temp }}/e2e
@@ -88,6 +92,8 @@ jobs:
             ${{ runner.temp }}/e2e/out*
             ${{ runner.temp }}/e2e/*.log
             ${{ runner.temp }}/e2e/llm*.jsonl
+            ${{ runner.temp }}/e2e/metrics-*.txt
+            ${{ runner.temp }}/e2e/shadow.jsonl
           if-no-files-found: warn
 
   image:

@@ -22,6 +22,7 @@ class FakeBackend:
         self.calls: list[tuple[str, str]] = []
         self.delay = delay
         self.listeners: list = []
+        self.failed_once: set[str] = set()
 
     def add_listener(self, listener) -> None:
         self.listeners.append(listener)
@@ -37,6 +38,13 @@ class FakeBackend:
         if self.delay:
             await asyncio.sleep(self.delay)
         last = text.strip().splitlines()[-1] if text.strip() else ""
+        if "[FAIL-ME]" in text:  # the model route is down: dsh's own retries exhausted
+            return RunOutcome(session_id, "", "error")
+        if "[RAISE-ME]" in text:
+            raise RuntimeError("transport lost twice")
+        if "[FAIL-ONCE]" in text and session_id not in self.failed_once:
+            self.failed_once.add(session_id)
+            return RunOutcome(session_id, "LLM error: 503", "error")
         if "[SILENT-ME]" in text:
             return RunOutcome(session_id, "[SILENT]", "completed")
         if "没有 @ 你" in text:  # judge prompt: speak only when named
@@ -50,6 +58,7 @@ def make_settings(**overrides) -> Settings:
     s.send_retry_delay = 0.05
     s.send_wait = 1.0
     s.judge_debounce = 0.1
+    s.fail_retry_delay = 0.05
     for k, v in overrides.items():
         setattr(s, k, v)
     return s

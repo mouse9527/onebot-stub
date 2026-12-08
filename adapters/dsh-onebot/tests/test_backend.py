@@ -20,6 +20,7 @@ from deepseek_harness.errors import JsonRpcError, TransportClosedError
 from conftest import make_settings, private_msg
 from dsh_onebot.backend import DshBackend
 from dsh_onebot.bridge import Bridge
+from dsh_onebot.config import DEFAULT_FALLBACK_TEXT
 
 
 class FakeRuntime:
@@ -221,10 +222,12 @@ async def test_bridge_timeout_then_next_message_on_same_session(runtime, backend
         await asyncio.wait_for(client.got_action.wait(), 3)
         await client.event(private_msg(1, 20001, "HANG"))
         await client.event(private_msg(2, 20001, "第二条"))  # right behind the slow one
-        sends = await client.wait_sends(1, timeout=5)
+        sends = await client.wait_sends(2, timeout=5)
         await asyncio.sleep(0.2)
-        assert len(client.sends()) == 1  # the timed-out turn never answers, not even late
-        assert sends[0]["params"]["message"][-1]["data"]["text"].endswith("第二条")
+        # the timed-out turn never answers itself, not even late: she says the fallback text instead (M-656)
+        texts = sorted(s["params"]["message"][-1]["data"]["text"] for s in client.sends())
+        assert len(sends) == 2 and len(texts) == 2
+        assert texts[0] == DEFAULT_FALLBACK_TEXT and texts[1].endswith("第二条")
         assert ends_before_start(runtime.events, "HANG", "第二条")
         assert runtime.max_active["qq-private-20001"] == 1
         assert len(runtime.harnesses) == 2

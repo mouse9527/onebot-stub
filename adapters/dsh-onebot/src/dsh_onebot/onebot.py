@@ -117,12 +117,14 @@ class OneBotServer:
         on_event: EventHandler,
         on_connect: ConnectHandler,
         ready: Callable[[], bool],
+        metrics: Callable[[], str] | None = None,
     ) -> None:
         self.path = path
         self.token = token
         self.on_event = on_event
         self.on_connect = on_connect
         self.ready = ready
+        self.metrics = metrics
         self.connection: Connection | None = None
         self._tasks: set[asyncio.Task] = set()
 
@@ -133,6 +135,8 @@ class OneBotServer:
             app.router.add_get("/", self.handle_ws)
         app.router.add_get("/livez", self.livez)
         app.router.add_get("/readyz", self.readyz)
+        if self.metrics is not None:
+            app.router.add_get("/metrics", self.metrics_page)
         return app
 
     async def livez(self, _request: web.Request) -> web.Response:
@@ -142,6 +146,11 @@ class OneBotServer:
         connected = self.connection is not None and not self.connection.closed
         body = {"dsh": self.ready(), "onebot_connected": connected}
         return web.json_response(body, status=200 if self.ready() else 503)
+
+    async def metrics_page(self, _request: web.Request) -> web.Response:
+        assert self.metrics is not None
+        return web.Response(text=self.metrics(), content_type="text/plain", charset="utf-8",
+                            headers={"X-Prometheus-Format": "0.0.4"})
 
     def _spawn(self, coro: Awaitable[Any]) -> None:
         task = asyncio.ensure_future(coro)

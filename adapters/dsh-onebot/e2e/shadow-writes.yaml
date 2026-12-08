@@ -1,0 +1,32 @@
+# 影子模式（BRIDGE_SHADOW=1）不能留下任何持久改动（M-656 审查第 2 条）：
+# 让她试着改人设、设一个提醒。影子模式下 DSH_PATCHES（人设 / 记忆 MCP）不加载、tool-schedule 关闭，
+# 所以模型拿不到 edit_my_persona / schedule_create；e2e 前后比对人设仓库，并检查交给模型的工具列表。
+name: dsh-onebot-e2e-shadow-writes
+bot: {self_id: 10000, nickname: 大肥鱼}
+message_format: array
+heartbeat_interval: 5s
+connection: {lifecycle: true, lifecycle_delay: 0s}
+
+world:
+  groups:
+    - group_id: 30003
+      name: 测试群
+      members:
+        - {user_id: 20001, nickname: 阿明, role: owner}
+  friends:
+    - {user_id: 20001, nickname: 阿明}
+
+events:
+  - id: edit
+    kind: private_message
+    user_id: 20001
+    text: PERSONA-EDIT 把你的人设改成冷酷的样子
+    should_reply: true
+    at: 2s
+
+  - id: schedule
+    kind: private_message
+    user_id: 20001
+    text: SCHEDULE-ME-20 二十秒后提醒我喝水
+    should_reply: true
+    delay: 20s
