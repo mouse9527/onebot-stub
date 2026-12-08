@@ -74,7 +74,7 @@ dsh 自己先按 `llm-retry` 重试模型请求（`llm-pi-ai` 路由没配 `retr
 | 指标 | 类型 | 含义 |
 |---|---|---|
 | `dsh_onebot_chat_received_total` | counter | 会交给她处理的输入数（@、戳、私聊、judge 模式下的未 @ 消息；`context` / `ignore` 模式的未 @ 消息不算） |
-| `dsh_onebot_chat_pending` | gauge | 还没被**回答**的输入数。回答 = 她决定沉默，或她的回复已被 OneBot 确认发出（影子模式下 = 草稿已记录）。失败 / 超时的轮不算；**回复生成了但一直发不出去也不算**（审查第 1 条） |
+| `dsh_onebot_chat_pending` | gauge | 还没被**回答**的输入数。回答 = 她决定沉默，或她的回复已被 OneBot 确认发出（影子模式下 = 草稿已记录）。失败 / 超时的轮不算；**回复生成了但一直发不出去也不算**（审查第 1 条）。**按每一轮实际带的输入记账**：一次沉默的 judge 只回答它自己那批消息，不会把之前发送失败的 @ 一起清掉；只有一条被 OneBot 确认发出的回复会顺带结清同会话里更早的、回复已丢失的输入（会话已恢复发送，丢失的回复不会重发，仍记在 `sends_total{result="failed"}` 里）。被撤回、或因缓存满被挤掉的未 @ 消息不再计入 |
 | `dsh_onebot_chat_oldest_pending_seconds` | gauge | 最早那条未回答的输入等了多久（0 = 没有） |
 | `dsh_onebot_chat_stalled` | gauge | 上一项超过 `BRIDGE_STALL_AFTER` 秒（默认 600）为 1 |
 | `dsh_onebot_chat_error_streak` | gauge | 连续以 `finish=error` 结束的轮数（任一完成的轮清零） |

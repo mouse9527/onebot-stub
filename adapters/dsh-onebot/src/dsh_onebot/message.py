@@ -105,6 +105,7 @@ class ContextLine:
     message_id: str
     who: str
     text: str
+    seq: int | None = None  # input number in the metrics (judge mode only; see metrics.Metrics.received)
 
 
 def build_group_prompt(group_id: int, context: list[ContextLine], who: str, text: str, *, poke: bool = False) -> str:

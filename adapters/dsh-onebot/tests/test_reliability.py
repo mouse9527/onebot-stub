@@ -205,8 +205,7 @@ def test_metrics_stall_after_threshold():
     m = Metrics(stall_after=60, clock=lambda: now[0])
     # before anything was received there is no chat; the first input creates every per-chat series
     assert "chat=" not in m.render()
-    m.received("qq-group-1")
-    covers = m.mark("qq-group-1")
+    first = m.received("qq-group-1")
     page = m.render()
     for name in ("chat_last_replied_timestamp_seconds", "chat_last_turn_end_timestamp_seconds"):
         assert f'dsh_onebot_{name}{{chat="qq-group-1"}} 0' in page  # present before the first reply
@@ -221,7 +220,7 @@ def test_metrics_stall_after_threshold():
     m.turn_finished("qq-group-1", "replied", "mention")
     assert 'dsh_onebot_chat_stalled{chat="qq-group-1"} 1' in m.render()
     m.received("qq-group-1")  # arrives while the turn runs: not covered by it
-    m.handled("qq-group-1", covers)  # e.g. her silence, or the send finally confirmed
+    m.handled("qq-group-1", [first])  # e.g. her silence
     page = m.render()
     assert 'dsh_onebot_chat_pending{chat="qq-group-1"} 1' in page
     assert 'dsh_onebot_chat_stalled{chat="qq-group-1"} 0' in page
@@ -229,6 +228,19 @@ def test_metrics_stall_after_threshold():
     assert 'dsh_onebot_chat_awaiting_reply_seconds{chat="qq-group-1"} 61' in page  # still no message out
     m.replied("qq-group-1")
     assert 'dsh_onebot_chat_awaiting_reply_seconds{chat="qq-group-1"} 0' in m.render()
+
+
+def test_metrics_settle_exactly_the_inputs_a_turn_carried():
+    m = Metrics(stall_after=60, clock=lambda: 0.0)
+    chat = "qq-group-1"
+    lost, judged, later, after = (m.received(chat) for _ in range(4))
+    m.handled(chat, [judged])  # a silent judge turn answers only its own input
+    assert sorted(m.chats[chat].arrivals) == [lost, later, after]
+    m.handled(chat, [later], delivered=True)  # a confirmed reply also settles older lost ones
+    assert sorted(m.chats[chat].arrivals) == [after]  # but nothing received after its inputs
+    m.handled(chat, [])  # nothing carried, nothing settled
+    m.handled(chat, [], delivered=True)
+    assert sorted(m.chats[chat].arrivals) == [after]
 
 
 async def test_first_reply_that_never_gets_out_shows_as_stalled(bridge_env, onebot):
@@ -250,7 +262,7 @@ async def test_first_reply_that_never_gets_out_shows_as_stalled(bridge_env, oneb
     assert sample(page, "chat_oldest_pending_seconds", chat=chat) > 0.3
     assert sample(page, "chat_awaiting_reply_seconds", chat=chat) > 0.3
     assert sample(page, "chat_last_replied_timestamp_seconds", chat=chat) == 0
-    # sending works again: the next answer lands and covers the old input too
+    # sending works again: the next confirmed reply settles the old, lost one too
     client.fail_sends = 0
     await client.event(group_msg(72, 20001, [AT_ME, text(" 现在呢")]))
     await client.wait_sends(1)
@@ -303,3 +315,34 @@ def test_m656_scenarios_parse():
     assert len(send_fails.action_faults) == 3 and len(send_fails.events) == 3
     for name in ("phase3.yaml", "shadow-writes.yaml"):
         assert load_scenario(here.parent / "e2e" / name).events
+
+
+async def test_silent_judge_turn_does_not_hide_an_earlier_lost_reply(bridge_env, onebot):
+    """Review M-656: @ whose reply is rejected, then an unrelated un-@ message judged silent."""
+    bridge, backend, server, client = await connected(bridge_env, onebot, stall_after=0.4, group_unmentioned="judge")
+    client.fail_sends = 1000
+    await client.event(group_msg(81, 20001, [AT_ME, text(" 在吗")]))
+    await asyncio.sleep(0.3)  # her reply is drafted, every send attempt rejected
+    await client.event(group_msg(82, 20002, [text("今天天气不错")]))  # judged: she stays silent
+    await asyncio.sleep(0.5)
+    await bridge.drain_tasks()
+    assert [c[1] for c in backend.calls if "没有 @ 你" in c[1]], "the un-@ message got its own judge turn"
+    assert client.sends() == []
+    page = await metrics_page(server)
+    chat = "qq-group-30003"
+    assert sample(page, "turns_total", kind="judge", outcome="silent") == 1
+    assert sample(page, "chat_pending", chat=chat) == 1  # the @ is still unanswered
+    assert sample(page, "chat_stalled", chat=chat) == 1
+    assert sample(page, "chat_oldest_pending_seconds", chat=chat) > 0.4
+
+
+async def test_recalled_judge_line_no_longer_waits(bridge_env, onebot):
+    bridge, _backend, server, client = await connected(bridge_env, onebot, group_unmentioned="judge", judge_debounce=5.0)
+    await client.event(group_msg(91, 20002, [text("发错了")]))
+    await asyncio.sleep(0.1)
+    assert sample(await metrics_page(server), "chat_pending", chat="qq-group-30003") == 1
+    await client.event({"post_type": "notice", "notice_type": "group_recall", "time": 2, "self_id": SELF_ID,
+                        "group_id": 30003, "user_id": 20002, "operator_id": 20002, "message_id": 91})
+    await asyncio.sleep(0.1)
+    assert sample(await metrics_page(server), "chat_pending", chat="qq-group-30003") == 0
+    bridge._drain(30003)  # cancel the pending debounce timer

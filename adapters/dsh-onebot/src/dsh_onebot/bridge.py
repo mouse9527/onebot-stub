@@ -225,8 +225,8 @@ class Bridge:
         message_id = event.get("message_id")
         if event.get("message_type") == "private":
             chat = Chat("private", user_id)
-            self.metrics.received(chat.session_id)
-            self._dispatch(chat, build_private_prompt(who, text), conn, quote=None, kind="private")
+            n = self.metrics.received(chat.session_id)
+            self._dispatch(chat, build_private_prompt(who, text), conn, quote=None, kind="private", inputs=(n,))
             return
         if event.get("message_type") != "group":
             return
@@ -241,17 +241,21 @@ class Bridge:
                 log.info("group %s: ignored un-@ message %s", group_id, message_id)
                 return
             buf = self._buffers.setdefault(group_id, deque(maxlen=max(self.settings.context_max, 1)))
-            buf.append(ContextLine(str(message_id), who, text))
+            seq = self.metrics.received(chat.session_id) if mode == "judge" else None
+            if len(buf) == buf.maxlen and buf[0].seq is not None:
+                # the oldest buffered line falls out unseen: no turn will ever carry it
+                self.metrics.handled(chat.session_id, (buf[0].seq,))
+            buf.append(ContextLine(str(message_id), who, text, seq))
             if mode == "judge":
-                self.metrics.received(chat.session_id)
                 self._arm_judge(group_id, conn)
             else:
                 log.info("group %s: buffered un-@ message %s (no model call)", group_id, message_id)
             return
         context = self._take_context(group_id, conn)
         prompt = build_group_prompt(group_id, context, who, text)
-        self.metrics.received(chat.session_id)
-        self._dispatch(chat, prompt, conn, quote=message_id if self.settings.quote_in_group else None, kind="mention")
+        n = self.metrics.received(chat.session_id)
+        self._dispatch(chat, prompt, conn, quote=message_id if self.settings.quote_in_group else None, kind="mention",
+                       inputs=(n,))
 
     def _on_notice(self, event: dict, conn: Connection) -> None:
         notice_type = event.get("notice_type")
@@ -266,12 +270,13 @@ class Bridge:
                 if not self._group_allowed(gid):
                     return
                 prompt = build_group_prompt(gid, self._take_context(gid, conn), who, "", poke=True)
-                self.metrics.received(Chat("group", gid).session_id)
-                self._dispatch(Chat("group", gid), prompt, conn, quote=None, kind="poke")
+                n = self.metrics.received(Chat("group", gid).session_id)
+                self._dispatch(Chat("group", gid), prompt, conn, quote=None, kind="poke", inputs=(n,))
             else:
                 uid = int(event.get("user_id") or 0)
-                self.metrics.received(Chat("private", uid).session_id)
-                self._dispatch(Chat("private", uid), build_private_prompt(who, "", poke=True), conn, quote=None, kind="poke")
+                n = self.metrics.received(Chat("private", uid).session_id)
+                self._dispatch(Chat("private", uid), build_private_prompt(who, "", poke=True), conn, quote=None,
+                               kind="poke", inputs=(n,))
         elif notice_type == "group_recall":
             gid = int(event.get("group_id") or 0)
             buf = self._buffers.get(gid)
@@ -279,6 +284,9 @@ class Bridge:
                 mid = str(event.get("message_id"))
                 kept = [c for c in buf if c.message_id != mid]
                 if len(kept) != len(buf):
+                    # a recalled line is never handed to her: it no longer waits for an answer
+                    self.metrics.handled(Chat("group", gid).session_id,
+                                         [c.seq for c in buf if c.message_id == mid and c.seq is not None])
                     buf.clear()
                     buf.extend(kept)
                     log.info("group %s: recalled message %s removed from pending context", gid, mid)
@@ -327,7 +335,8 @@ class Bridge:
             return
         quote = lines[-1].message_id if self.settings.quote_in_group else None
         log.info("group %s: handing %d un-@ message(s) to her to decide", group_id, len(lines))
-        self._dispatch(Chat("group", group_id), build_judge_prompt(group_id, lines), conn, quote=quote, kind="judge")
+        self._dispatch(Chat("group", group_id), build_judge_prompt(group_id, lines), conn, quote=quote, kind="judge",
+                       inputs=tuple(c.seq for c in lines if c.seq is not None))
 
     # ------------------------------------------------------------------ turns
 
@@ -336,9 +345,10 @@ class Bridge:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    def _dispatch(self, chat: Chat, prompt: str, conn: Connection | None, *, quote: object, kind: str) -> None:
-        covers = self.metrics.mark(chat.session_id)  # this turn answers every input received so far
-        self._spawn(self._turn(chat, prompt, conn, quote, kind, covers))
+    def _dispatch(self, chat: Chat, prompt: str, conn: Connection | None, *, quote: object, kind: str,
+                  inputs: tuple[int, ...] = ()) -> None:
+        """Queue one turn; ``inputs`` are the metric input numbers this turn (and only this turn) answers."""
+        self._spawn(self._turn(chat, prompt, conn, quote, kind, inputs))
 
     async def _attempt(self, chat: Chat, prompt: str) -> Attempt:
         try:
@@ -357,7 +367,8 @@ class Bridge:
             return Attempt("error", "", outcome.finish_reason)
         return Attempt("ok", outcome.final_response.strip(), outcome.finish_reason)
 
-    async def _turn(self, chat: Chat, prompt: str, conn: Connection | None, quote: object, kind: str, covers: int) -> None:
+    async def _turn(self, chat: Chat, prompt: str, conn: Connection | None, quote: object, kind: str,
+                    covers: tuple[int, ...]) -> None:
         sid = chat.session_id
         addressed = kind in ADDRESSED
         lock = self._locks.setdefault(sid, asyncio.Lock())
@@ -383,7 +394,7 @@ class Bridge:
                             sid, kind, result.status, attempt_no)
                 self.metrics.inc("fallbacks_total")
                 if await self._deliver(chat, fallback, conn, quote, decision="fallback", **base):
-                    self.metrics.handled(sid, covers)
+                    self.metrics.handled(sid, covers, delivered=self.shadow is None)
             else:
                 log.warning("%s: silent (finish=%s, %s turn %s)", sid, result.finish, kind, result.status)
                 self._shadow(decision="error", draft="", **base)
@@ -396,7 +407,7 @@ class Bridge:
         # The inputs are answered only once the OneBot side confirmed the reply: a draft whose send keeps
         # failing leaves them pending, so the chat shows up as stalled.
         if await self._deliver(chat, result.reply, conn, quote, decision="speak", **base):
-            self.metrics.handled(sid, covers)
+            self.metrics.handled(sid, covers, delivered=self.shadow is None)
 
     def _count(self, sid: str, kind: str, result: Attempt) -> None:
         if result.status == "ok":

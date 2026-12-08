@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 PREFIX = "dsh_onebot"
@@ -51,8 +51,7 @@ class ChatHealth:
     """What one chat (= one dsh Session) received and what came of it."""
 
     received: int = 0  # inputs that will be (or were) handed to her in a turn
-    handled: int = 0  # inputs covered by an answer that landed
-    arrivals: dict[int, float] = field(default_factory=dict)  # input number -> wall time, unhandled only
+    arrivals: dict[int, float] = field(default_factory=dict)  # input number -> wall time, unanswered only
     awaiting_since: float | None = None  # first input after the last delivered message
     last_received: float = 0.0
     last_turn_end: float = 0.0
@@ -88,10 +87,6 @@ class Metrics:
             health.awaiting_since = now
         return health.received
 
-    def mark(self, chat: str) -> int:
-        """Number of the latest input of ``chat`` (a turn dispatched now covers everything up to it)."""
-        return self.chats[chat].received
-
     def turn_finished(self, chat: str, outcome: str, kind: str) -> None:
         """One run of a turn ended with ``outcome`` (counts and the finish=error streak only).
 
@@ -106,12 +101,21 @@ class Metrics:
         health.error_streak = 0
         health.last_turn_end = self.clock()
 
-    def handled(self, chat: str, covers: int) -> None:
-        """Inputs up to number ``covers`` are answered (silence, a confirmed send, or a shadow record)."""
+    def handled(self, chat: str, inputs: Iterable[int], *, delivered: bool = False) -> None:
+        """Exactly these inputs are answered (silence, a confirmed send, a shadow record) or dropped.
+
+        Only the inputs a turn actually carried: a silent judge turn never settles an earlier @ whose reply
+        was lost. With ``delivered`` (the OneBot side confirmed this turn's reply) inputs received before the
+        earliest of them are settled too: the chat demonstrably delivers again, and a lost reply is never
+        resent (it stays counted in ``sends_total{result="failed"}``), so it would otherwise stay stalled forever.
+        """
         health = self.chats[chat]
-        if covers > health.handled:
-            health.handled = covers
-            for n in [n for n in health.arrivals if n <= covers]:
+        inputs = list(inputs)
+        for n in inputs:
+            health.arrivals.pop(n, None)
+        if delivered and inputs:
+            cutoff = min(inputs)
+            for n in [n for n in health.arrivals if n < cutoff]:
                 del health.arrivals[n]
 
     def replied(self, chat: str) -> None:
@@ -170,7 +174,7 @@ class Metrics:
         family("chat_received_total", "counter", "Inputs a turn covers (addressed messages, pokes, judged batches).",
                per_chat(lambda h: h.received))
         family("chat_pending", "gauge", "Inputs whose answer has not landed yet.",
-               per_chat(lambda h: h.received - h.handled))
+               per_chat(lambda h: len(h.arrivals)))
         family("chat_oldest_pending_seconds", "gauge", "Age of the oldest unanswered input (0 = none).",
                per_chat(lambda h: round(now - h.oldest_pending(), 3) if h.oldest_pending() is not None else 0))
         family("chat_stalled", "gauge", "1 when the oldest pending input is older than BRIDGE_STALL_AFTER seconds.",
