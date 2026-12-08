@@ -5,6 +5,7 @@
 # reminders delivered back to their chat, a duplicated event, a rejected send, and a reminder that
 # falls due while everything is down.
 # M-663: "remind me in two minutes" seconds after the previous turn: she asks the clock tool for the time.
+# M-668: subagent + wait_agent: her summary arrives once although the same turn ends with [SILENT].
 # M-656 (dsh 0.2.3-alpha.3): an @ whose model requests fail until the bridge's delayed retry, an @ whose
 # model route stays down (fallback text), the edit_my_persona MCP handshake, /metrics, and shadow mode.
 #
@@ -17,7 +18,7 @@ ROOT=$(cd "$HERE/../../.." && pwd)
 WORK=${WORK:-$(mktemp -d)}
 DATA="$WORK/data"
 export DSH_ONEBOT_TOKEN=e2e-token
-mkdir -p "$DATA" "$WORK/out1" "$WORK/out2" "$WORK/out3" "$WORK/out4" "$WORK/out5" "$WORK/out6" "$WORK/out7" "$WORK/out8" "$WORK/out9" "$WORK/out10"
+mkdir -p "$DATA" "$WORK/out1" "$WORK/out2" "$WORK/out3" "$WORK/out4" "$WORK/out5" "$WORK/out6" "$WORK/out7" "$WORK/out8" "$WORK/out9" "$WORK/out10" "$WORK/out11"
 chmod 0777 "$DATA"   # the container runs as uid 10001
 
 python "$HERE/fake_llm.py" --port 4000 --log "$WORK/llm.jsonl" >"$WORK/fake-llm.log" 2>&1 &
@@ -146,6 +147,15 @@ else
 fi
 curl -fsS http://127.0.0.1:6700/metrics | grep '^dsh_onebot_clock_calls_total' || { echo "FAIL: clock_calls_total missing"; status=1; }
 cp "$WORK/llm.jsonl" "$WORK/llm-clock.jsonl"
+
+echo "=== M-668: subagent + wait_agent — the summary arrives once though the turn ends with [SILENT] ==="
+: >"$WORK/llm.jsonl"
+run_stub "$WORK/out11" "$HERE/subagent.yaml" --linger 20s --window 120s || status=1
+docker logs dsh-onebot >"$WORK/bridge-5c.log" 2>&1 || true
+check2 --mode subagent --scenario "$HERE/subagent.yaml" --report "$WORK/out11/report.json" --llm-log "$WORK/llm.jsonl" \
+  --bridge-log "$WORK/bridge-5c.log"
+grep "qq-private-20004\|turn started by" "$WORK/bridge-5c.log" | tail -n 20 || true
+cp "$WORK/llm.jsonl" "$WORK/llm-subagent.jsonl"
 
 # ------------------------------------------------------------------------------------------ M-656
 check3() { python "$HERE/check_phase3.py" "$@" || status=1; }

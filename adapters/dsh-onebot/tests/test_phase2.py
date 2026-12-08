@@ -164,11 +164,12 @@ def test_tracker_classifies_turns():
 def test_bridge_reply_skips_a_trailing_reminder_turn():
     events = [p["event"] for _m, p in turn_events("s", [user("[QQ 私聊]\nx: hi")], "我的回答")]
     events += [p["event"] for _m, p in turn_events("s", [user(REMINDER, "schedule")], "提醒的回答")]
-    assert bridge_reply(events, "提醒的回答") == "我的回答"
-    assert bridge_reply([], "fallback") == "fallback"
+    assert bridge_reply(events, "提醒的回答").replies == ("我的回答",)
+    assert bridge_reply([], "fallback").replies == ("fallback",)
     # silence of our own turn stays silence
     events = [p["event"] for _m, p in turn_events("s", [user("[QQ 私聊]\nx: hi")], "[SILENT]")]
-    assert bridge_reply(events, "x") == "[SILENT]"
+    out = bridge_reply(events, "x")
+    assert (out.last, out.replies) == ("[SILENT]", ())
 
 
 def test_chat_from_session_id():

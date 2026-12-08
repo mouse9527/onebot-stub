@@ -1,7 +1,7 @@
 """Assertions for the phase 2 e2e runs (bridge in judge mode, real dsh runtime, fake model).
 
-Usage: python check_phase2.py --mode basics|phase2|restart|clock --scenario s.yaml --report out/report.json
-                              [--llm-log llm.jsonl] [--label text]
+Usage: python check_phase2.py --mode basics|phase2|restart|clock|subagent --scenario s.yaml --report out/report.json
+                              [--llm-log llm.jsonl] [--bridge-log bridge.log] [--label text]
 Exit 1 on failure; appends a markdown summary to $GITHUB_STEP_SUMMARY when set.
 
 - basics:  scenarios/group-basics.yaml — every labeled event graded as expected, in particular the
@@ -14,6 +14,10 @@ Exit 1 on failure; appends a markdown summary to $GITHUB_STEP_SUMMARY when set.
 - clock:   e2e/clock.yaml (M-663) — "remind me in two minutes" asked seconds after the previous turn
            (inside dsh's 10-minute time-context interval): she calls the clock tool mcp__clock__now, the
            reminder is created due 120 s after the time it returned, and it arrives in that private chat.
+- subagent: e2e/subagent.yaml (M-668) — she spawns a subagent and waits for it; the child reports through
+           send_message; her summary reaches the private chat exactly once although the same turn then
+           answered the subagent's "finished" notice with [SILENT] (the bridge log shows that shape, so the
+           run really covered the dsh 0.2.3-alpha.3 regression).
 """
 
 from __future__ import annotations
@@ -35,10 +39,11 @@ def chat(value) -> tuple[str, int] | None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", required=True, choices=["basics", "phase2", "restart", "clock"])
+    ap.add_argument("--mode", required=True, choices=["basics", "phase2", "restart", "clock", "subagent"])
     ap.add_argument("--scenario", required=True)
     ap.add_argument("--report", required=True)
     ap.add_argument("--llm-log")
+    ap.add_argument("--bridge-log")
     ap.add_argument("--label", default="")
     args = ap.parse_args()
 
@@ -138,6 +143,37 @@ def main() -> int:
         notes.append(f"reminders delivered: {len(reminders)}")
         if len(reminders) != 1:
             failures.append(f"expected the two-minute reminder once in private 20003, got {len(reminders)}")
+    elif args.mode == "subagent":
+        where = ("private", 20004)
+        ok = [r for r in requests if r.get("status") == 200]
+        called = [str((r.get("tool_call") or {}).get("name") or "") for r in ok]
+        for tool in ("subagent", "wait_agent", "send_message"):
+            n = sum(1 for c in called if c == tool or c.endswith("__" + tool))
+            notes.append(f"{tool} calls by the model: {n}")
+            if n != 1:
+                failures.append(f"expected one {tool} call, got {n}")
+        summaries = [r for r in ok if (r.get("reply") or "").startswith("SUBAGENT-SUMMARY")]
+        notices = [r for r in ok if any("Background subagent" in t for t in r.get("turn_inputs") or [])]
+        notes.append(f"summary requests: {len(summaries)}; requests answering the finished notice: "
+                     f"{[r.get('reply') for r in notices]}")
+        if len(summaries) != 1:
+            failures.append(f"expected her to write the summary once, got {len(summaries)}")
+        if not notices or any(r.get("reply") != "[SILENT]" for r in notices):
+            failures.append("the subagent's finished notice did not reach her as its own input answered [SILENT]")
+        delivered = sends_with("SUBAGENT-SUMMARY", where, ok_only=True)
+        notes.append(f"summaries delivered to private 20004: {len(delivered)}")
+        if len(delivered) != 1:
+            failures.append(f"expected the summary exactly once in private 20004, got {len(delivered)}")
+        if [s for s in sends if chat(s.get("chat")) == where and "SUBAGENT-SUMMARY" not in (s.get("text") or "")]:
+            failures.append("something other than the summary was sent to private 20004")
+        if sends_with("NO-SUBAGENT-TOOL") or sends_with("WAITED-WITHOUT-RESULT"):
+            failures.append("the subagent tools were missing or wait_agent returned without the result")
+        log = Path(args.bridge_log).read_text(encoding="utf-8") if args.bridge_log and Path(args.bridge_log).exists() else ""
+        same_turn = [line for line in log.splitlines() if "qq-private-20004: her last step was silent" in line]
+        notes.append(f"bridge: {same_turn[0].split(' INFO ')[-1] if same_turn else 'no silent last step logged'}")
+        if not same_turn:
+            failures.append("the run did not reproduce the regression shape (summary, then [SILENT] to the notice in "
+                            "the same turn); check the fake model's CHILD_FINISH_DELAY / SUMMARY_DELAY timing")
     else:
         reminders = sends_with("REMINDER-FIRED", ("private", 20002), ok_only=True)
         notes.append(f"reminders delivered after the restart: {len(reminders)}")
