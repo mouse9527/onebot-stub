@@ -8,9 +8,9 @@ The current turn's input is every user message after the last assistant message.
 - a judge prompt (un-@ group messages, ``没有 @ 你``) → speaks only when one of the new messages
   names ``大肥鱼``, otherwise ``[SILENT]``;
 - ``[SILENT-ME]`` → ``[SILENT]``;
-- ``LLM-DOWN`` in the turn → HTTP 503 every time (the model route is down: dsh's retries run out, so do
+- ``LLM-DOWN`` in the latest bridge prompt → HTTP 503 every time (the model route is down: dsh's retries run out, so do
   the bridge's delayed retry, and she answers the fallback text);
-- ``LLM-FLAKY`` in the turn → HTTP 503 until the bridge's delayed retry (its prompt carries ``这是重试``),
+- ``LLM-FLAKY`` in the latest bridge prompt → HTTP 503 until the bridge's delayed retry (its prompt carries ``这是重试``),
   which then succeeds;
 - ``PERSONA-READ`` → a call of the ``get_my_persona`` MCP tool; after its result → ``PERSONA-RESULT <result>``;
 - ``PERSONA-EDIT`` → a call of ``edit_my_persona`` when that tool is offered (``PERSONA-EDITED <result>``
@@ -61,6 +61,26 @@ def turn_inputs(messages: list[dict]) -> list[str]:
     return out
 
 
+def step_inputs(messages: list[dict]) -> list[str]:
+    """User texts that started the current tool loop: after the last assistant message without tool calls.
+
+    While she is calling tools the request ends with ``assistant(tool_calls) -> tool``, so
+    :func:`turn_inputs` is empty there; this looks past those.
+    """
+    out: list[str] = []
+    for m in messages:
+        if m.get("role") == "assistant" and not m.get("tool_calls"):
+            out = []
+        elif m.get("role") == "user":
+            out.append(_text(m.get("content")))
+    return out
+
+
+def bridge_prompt(inputs: list[str]) -> str:
+    """The latest bridge prompt (``[QQ ...``) among ``inputs``; earlier ones may be left over from failed turns."""
+    return next((t for t in reversed(inputs) if t.lstrip().startswith("[QQ ")), inputs[-1] if inputs else "")
+
+
 def _judge(text: str) -> str:
     new = text.split("---")[0].splitlines()[1:]
     return "我在呢，叫我啦？" if any("大肥鱼" in line for line in new) else "[SILENT]"
@@ -70,9 +90,10 @@ def reply_for(messages: list[dict], tools: list[str] | None = None) -> str | dic
     """Text to answer with, or a dict describing one tool call."""
     tools = tools or []
     if messages and messages[-1].get("role") == "tool":
-        if any("PERSONA-EDIT" in t for t in turn_inputs(messages)):
+        started = step_inputs(messages)
+        if any("PERSONA-EDIT" in t for t in started):
             return "PERSONA-EDITED " + " ".join(_text(messages[-1].get("content")).split())[:400]
-        if any("PERSONA-READ" in t for t in turn_inputs(messages)):
+        if any("PERSONA-READ" in t for t in started):
             return "PERSONA-RESULT " + " ".join(_text(messages[-1].get("content")).split())[:400]
         users = [_text(m.get("content")) for m in messages if m.get("role") == "user"]
         seconds = next((m.group(1) for t in reversed(users) for m in [_SCHEDULE_ME.search(t)] if m), "?")
@@ -103,7 +124,7 @@ def reply_for(messages: list[dict], tools: list[str] | None = None) -> str | dic
         }}
     if "[SILENT-ME]" in joined:
         return "[SILENT]"
-    prompt = next((t for t in reversed(inputs) if t.lstrip().startswith("[QQ ")), inputs[-1] if inputs else "")
+    prompt = bridge_prompt(inputs)
     if "没有 @ 你" in prompt:
         return _judge(prompt)
     lines = [ln.strip() for ln in prompt.strip().splitlines() if ln.strip() and not ln.strip().startswith("（")]
@@ -112,12 +133,16 @@ def reply_for(messages: list[dict], tools: list[str] | None = None) -> str | dic
 
 
 def unavailable(messages: list[dict]) -> bool:
-    """Whether this request fails with 503 (see LLM-DOWN / LLM-FLAKY above)."""
-    inputs = turn_inputs(messages)
-    joined = "\n".join(inputs)
-    if "LLM-DOWN" in joined:
+    """Whether this request fails with 503 (see LLM-DOWN / LLM-FLAKY above).
+
+    Only the latest bridge prompt counts: a turn that failed leaves its prompt in the Session without an
+    assistant answer, and it must not take down the later turns of that chat. The bridge's delayed retry
+    is one prompt that repeats the message and adds the retry note.
+    """
+    prompt = bridge_prompt(step_inputs(messages))
+    if "LLM-DOWN" in prompt:
         return True
-    return "LLM-FLAKY" in joined and not any("这是重试" in t for t in inputs)
+    return "LLM-FLAKY" in prompt and "这是重试" not in prompt
 
 
 def build_app(log_path: Path) -> web.Application:

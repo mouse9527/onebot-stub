@@ -28,6 +28,13 @@ from pathlib import Path
 import yaml
 
 FALLBACK = "刚刚走神了，等下再回你"
+SEED = "e2e 种子人设"  # what run.sh commits to the persona repository before the reliability run
+
+
+def body(send: dict) -> str:
+    """A send's text without the ``[reply]`` the stub renders for a quoted reply segment."""
+    text = (send.get("text") or "").strip()
+    return text[len("[reply]"):].strip() if text.startswith("[reply]") else text
 
 
 def metric(page: str, name: str, **labels: str) -> float | None:
@@ -72,12 +79,12 @@ def main() -> int:
             failures.append("edit_my_persona MCP tools were not offered (handshake failed?)")
 
         def texts(marker: str) -> list[str]:
-            return [s.get("text") or "" for s in sends if marker in (s.get("text") or "")]
+            return [body(s) for s in sends if marker in body(s)]
 
         persona = texts("PERSONA-RESULT")
         notes.append(f"persona tool result relayed: {persona[:1]}")
-        if len(persona) != 1 or "version" not in persona[0]:
-            failures.append("the get_my_persona call did not come back with a version")
+        if len(persona) != 1 or "version" not in persona[0] or SEED not in persona[0]:
+            failures.append("the get_my_persona call did not come back with the seeded persona and its version")
         flaky_503 = [r for r in requests if r.get("status") == 503 and any("LLM-FLAKY" in t for t in r.get("turn_inputs") or [])]
         down_503 = [r for r in requests if r.get("status") == 503 and any("LLM-DOWN" in t for t in r.get("turn_inputs") or [])]
         notes.append(f"503 answers: LLM-FLAKY {len(flaky_503)}, LLM-DOWN {len(down_503)} (dsh's own retries included)")
@@ -86,9 +93,9 @@ def main() -> int:
         if len(down_503) < 2 * len(flaky_503):
             failures.append("the down model route was not tried again by the bridge's delayed retry")
         flaky = texts("LLM-FLAKY")
-        if len(flaky) != 1 or flaky[0].strip() == FALLBACK:
+        if len(flaky) != 1 or flaky[0] == FALLBACK:
             failures.append(f"the delayed retry did not answer the flaky @: {flaky}")
-        fallback = [s for s in sends if (s.get("text") or "").strip() == FALLBACK]
+        fallback = [s for s in sends if body(s) == FALLBACK]
         notes.append(f"fallback replies: {len(fallback)}")
         if len(fallback) != 1:
             failures.append(f"expected exactly one fallback reply, got {len(fallback)}")

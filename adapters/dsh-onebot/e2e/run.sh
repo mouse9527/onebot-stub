@@ -138,6 +138,9 @@ check3() { python "$HERE/check_phase3.py" "$@" || status=1; }
 echo "=== M-656: @ failures (delayed retry, fallback), edit_my_persona MCP handshake, /metrics ==="
 docker rm -f dsh-onebot >/dev/null
 mkdir -p "$WORK/persona"
+# A committed persona to read back (and, in shadow mode, to compare before/after against a non-empty repo).
+(cd "$WORK/persona" && git init -q && printf '我是大肥鱼（e2e 种子人设）。\n' >SOUL.md && git add SOUL.md \
+  && git -c user.name=e2e -c user.email=e2e@example.invalid commit -qm "e2e seed persona")
 PERSONA_MCP_TOKEN=e2e-persona edit-my-persona --transport http --host 127.0.0.1 --port 8765 \
   --repo-dir "$WORK/persona" >"$WORK/persona.log" 2>&1 &
 PERSONA_PID=$!
