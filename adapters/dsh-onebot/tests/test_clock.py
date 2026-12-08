@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfoNotFoundError
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -31,7 +32,7 @@ def test_now_payload_other_zone():
 
 
 def test_unknown_zone_fails_at_startup():
-    with pytest.raises(Exception):
+    with pytest.raises(ZoneInfoNotFoundError):
         ClockServer("Mars/Olympus")
 
 
