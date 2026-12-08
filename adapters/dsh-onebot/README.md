@@ -21,6 +21,7 @@ NapCat / onebot-stub ──反向 WS──▶ dsh-onebot（OneBot 服务端，:6
 | 戳一戳（目标是她） | 视为被叫到，按群 / 私聊各自起一轮 |
 | 群撤回 | 从还没送出的未 @ 缓存里删掉被撤回的那条 |
 | 回复为空或以 `[SILENT]` 开头 | 什么也不发 |
+| 一轮里回答了不止一次（M-668） | 一轮进行中到达的输入（子 agent 发来的消息、「子 agent 已结束」通知、到点的提醒）会插进这一轮的下一步，所以一轮可以有好几步各自给出回答（不带工具调用的助手消息）。**这一轮所有非 `[SILENT]` 的回答按顺序都发**，只有第一条引用原消息；紧挨着重复的同一句只发一次；某一步回 `[SILENT]` 只表示这一步不补充，**不会吞掉同一轮里更早的回答**。跟工具调用一起出现的文字是过程中的旁白，不发（除非整轮没有任何一步给出回答，才沿用最后一条文字）。见下「子 agent 汇总」 |
 | 同一事件重复投递 | `BRIDGE_DEDUP_TTL` 秒内只处理一次（消息按类型 + 群 + 发送者 + `message_id` + `time` 识别，其它事件按整帧） |
 | 发送被 OneBot 拒绝（`status: failed`，如 retcode 1200） | 原样重发，最多 `BRIDGE_SEND_RETRIES` 次，间隔 `BRIDGE_SEND_RETRY_DELAY` 秒起翻倍；超时没回执的**不重发**（可能已经发出去了）；没有连接时最多等 `BRIDGE_SEND_WAIT` 秒等 OneBot 重连 |
 | 不是桥发起的一轮（定时任务到点、后台子 agent 结束后唤醒） | 适配器跟踪运行时的会话事件，这一轮结束后把她的回复发到这个 Session 对应的聊天（群 / 私聊）；`[SILENT]` 不发。见下「定时任务回到原聊天」 |
@@ -40,7 +41,8 @@ dsh 自己先按 `llm-retry` 重试模型请求（`llm-pi-ai` 路由没配 `retr
 | 被叫到（@、戳一戳、私聊），`finish=error` 或运行抛异常（如运行时连续两次断开） | 记 WARNING；**持有该 Session 的锁**等 `BRIDGE_FAIL_RETRY_DELAY` 秒（默认 30），把同一提示词末尾加一行「（上一条刚才没能回复出去，这是重试。）」再跑一次；成功就照常回复（带引用）；仍失败就回 `BRIDGE_FALLBACK_TEXT`（默认「刚刚走神了，等下再回你」，引用原消息；设为空串则不回） |
 | 被叫到，单轮超时（`DSH_RUN_TIMEOUT`） | 不再重试（一次超时已经花掉了整个时间预算），直接回兜底句 |
 | 未 @ 的 judge 批次失败 | 不重试、不兜底（沉默本来就是合法回答），记 WARNING `silent (finish=error, judge turn error)` |
-| 定时提醒等非桥发起的轮 | 不变（运行时自己的轮，桥只转发结果） |
+| 任何一轮以 `finish=error` 结束，但失败那一步之前她已经写完了回答（M-668：汇总写好，回应「子 agent 已结束」通知的那一步模型请求重试耗尽） | **照常发已写完的回答**（规则同「一轮里回答了不止一次」，只算已完成的步骤回答，不沿用最后一条文字），不重试、不兜底；记 WARNING `turn ended with finish=error ... after N completed answer(s); sending them, no retry or fallback`。dsh 把失败的请求记成 `assistant/attempt`、从不记成 `assistant/message`，所以这些回答都是完整的。这一轮在 `turns_total` 里仍记 `outcome="error"`、计入 `error_streak` |
+| 定时提醒等非桥发起的轮 | 运行时自己的轮，桥只转发结果；以 `finish=error` 结束时只转发已写完的步骤回答（不转发工具调用旁的旁白） |
 
 失败的那一轮的提示词留在 dsh 会话历史里，所以重试那轮她能看到两遍同一条消息（第二遍标明是重试）。
 
@@ -56,6 +58,7 @@ dsh 自己先按 `llm-retry` 重试模型请求（`llm-pi-ai` 路由没配 `retr
 
 - `kind`：`mention` / `poke` / `private` / `judge`（未 @ 批次）/ `unsolicited`（定时提醒等，另带 `triggers`）。
 - `decision`：`speak`（`draft` 是她要发的话）/ `silent`（`[SILENT]` 或空）/ `error`（未 @ 批次失败）/ `fallback`（被叫到的一轮两次都失败，`draft` 是兜底句）。
+- 一轮发了不止一条时，每条一行 `speak`，另带 `part`（如 `"1/2"`）。
 - `input` 是桥交给她的原文（含群友昵称、QQ 号和消息内容），**是聊天数据**：只留在运行时自己的卷上，拿出来打分或分享前先脱敏。文件不轮转（S0 预计 1–2 天）。
 - 已知差异：她的草稿照常进入 dsh 会话历史，所以影子期间她「以为」自己说过这些话；切回正常模式前要不要清会话由验证方案决定。
 
@@ -99,7 +102,7 @@ dsh 的 IM 子系统（`@deepseek-ai/dsh-im` / `dsh-im-bundle`，带 `inject`、
 | 要求 | rc.2 里能怎么做 | 本适配器 |
 |---|---|---|
 | 未 @ 用 `inject` 只入队不唤醒 | 运行时内部有 `agent.inject()`，但 SDK 线协议只暴露 `session/prompt` / `session/query`（都是 followup，会唤醒） | 做不到「入队不唤醒」。`judge` 模式把未 @ 消息成批交给她判断（每批一次模型调用），消息全部进会话历史；`context` 模式仍可选（不唤醒、但她无法在未 @ 时主动开口） |
-| 定时到点回到原 IM 会话 | 定时提醒以 `source.kind=schedule` 的 user 消息投进**创建它的那个 Session**（`target=this_session`），运行时把该 Session 的所有事件作为 `session.event` 通知推给 SDK 客户端 | 兜底：「订阅会话通知后转发」。每个运行时进程一条不过滤的订阅（在进程启动前注册，启动时补投的提醒也收得到），按轮（`turn/start` … `turn/end`）看这一轮消费了什么输入：消费了桥的提示词（总以 `[QQ ` 开头）的轮由桥自己回复；只消费了别的输入（定时提醒、子 agent 结果）的轮，结束后把最后一条助手消息发到 `qq-group-<群号>` / `qq-private-<QQ>` 对应的聊天 |
+| 定时到点回到原 IM 会话 | 定时提醒以 `source.kind=schedule` 的 user 消息投进**创建它的那个 Session**（`target=this_session`），运行时把该 Session 的所有事件作为 `session.event` 通知推给 SDK 客户端 | 兜底：「订阅会话通知后转发」。每个运行时进程一条不过滤的订阅（在进程启动前注册，启动时补投的提醒也收得到），按轮（`turn/start` … `turn/end`）看这一轮消费了什么输入：消费了桥的提示词（总以 `[QQ ` 开头）的轮由桥自己回复；只消费了别的输入（定时提醒、子 agent 结果）的轮，结束后把这一轮的回答（规则同上「一轮里回答了不止一次」）发到 `qq-group-<群号>` / `qq-private-<QQ>` 对应的聊天 |
 | 定时那一轮 `im_*` 工具还在 | rc.2 没有 `im_*` 工具 | 做不到。她不能在定时那一轮里自己调用发送工具；改为她的回复文本由适配器转发（和对话轮一样） |
 | 重启后会话恢复（托管会话） | `session/resume` 恢复历史；停机期间到点的提醒在下次启动、SDK 初始化后由运行时自己恢复 Session 并投递（「只投最近一次错过的」） | 对话 Session 第一次使用时先 `resume`；停机期间到点的提醒照常转发（发送时最多等 `BRIDGE_SEND_WAIT` 秒等 OneBot 连上）。e2e 里验证 |
 
@@ -109,6 +112,22 @@ dsh 的 IM 子系统（`@deepseek-ai/dsh-im` / `dsh-im-bundle`，带 `inject`、
 - 桥的提示词和定时提醒被同一轮消费时（提醒恰好在桥的一轮开始前到达），这一轮算桥的，只回一条。
 - 桥的一轮结束后、同一 Session 紧接着跑的提醒轮由转发路径单独发；桥自己只回它那一轮的回复（不会把提醒的回复当成自己的）。
 - 定时提醒文本对她可见的是 dsh 固定的 `[SCHEDULE REMINDER] …` 框架加上她当时写的 `prompt`；她要在回复里写清楚提醒的是谁。
+
+## 子 agent 汇总（M-668）
+
+ai-poc 在 dsh 0.2.3-alpha.3 上回归 6.2 (d) 时，她派子 agent、`wait_agent` 等它、写好了汇总，汇总却没发出去。原因是 alpha.3 改了子 agent 结果的投递方式：
+
+| | 0.2.2-rc.2 | 0.2.3-alpha.3 |
+|---|---|---|
+| 子 agent 交回结果 | 一条 `subagent-settled` 通知，结束语内联在里面 | 子 agent 先用 `send_message` 发给父会话（`agent-message` 转发），结束后再来一条 `subagent-settled` 通知（「结束语已省略」） |
+| 父会话那一轮 | 一步：读通知 → 汇总，轮结束 | 第 3 步读转发 → 汇总；结束通知在这一步进行中到达，插进第 4 步，她回 `[SILENT]` |
+| 旧适配器 | 发最后一条 = 汇总 ✓ | 发最后一条 = `[SILENT]`，汇总被吞 ✗ |
+
+适配器现在按上表「一轮里回答了不止一次」的规则取回复，不 fork dsh。走到这种情况时桥会记一行 INFO：`<session>: her last step was silent ('[SILENT]'); sending the 1 earlier answer(s) of this turn`。
+
+e2e 的 `e2e/subagent.yaml` 按真实那一轮的形状和时序走（假模型让子 agent 用 `send_message` 回报，汇总那一步故意慢于子 agent 结束，使结束通知落在同一轮的下一步），断言：`subagent` / `wait_agent` / `send_message` 各调用一次，结束通知作为单独输入被回 `[SILENT]`，桥日志里出现上面那行，汇总送达私聊**恰好一次**。
+
+同一场景里还有一条「汇总写好之后，回应结束通知的那一步模型一直 503」（`SUBAGENT-ERR`，私聊 20005；dsh 重试约 15 秒后这一轮以 `finish=error` 结束），断言：汇总送达**恰好一次**，桥没有延迟重试、没有发兜底句，桥日志里有上面那行 WARNING。
 
 ## 取时间工具（M-663）
 

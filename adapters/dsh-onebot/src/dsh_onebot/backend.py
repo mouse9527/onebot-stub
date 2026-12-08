@@ -36,8 +36,13 @@ log = logging.getLogger("dsh_onebot.backend")
 @dataclass
 class RunOutcome:
     session_id: str
-    final_response: str
+    final_response: str  # her last text in the bridge's turn (the draft of a silence)
     finish_reason: str | None
+    #: What to send, in order; empty = she stayed silent. ``None``: derive it from ``final_response``.
+    replies: tuple[str, ...] | None = None
+    #: Her completed step answers in the bridge's turn (no last-text fallback): what still gets sent when
+    #: the run ended with ``finish=error`` (see activity.py). ``None``/empty: nothing completed.
+    answered: tuple[str, ...] | None = None
 
 
 class RunAborted(Exception):
@@ -273,7 +278,8 @@ class DshBackend:
         if state.cancel.is_set():
             raise RunAborted(session_id)  # finished after its deadline: the bridge has moved on
         reply = bridge_reply(list(getattr(result, "events", None) or []), result.final_response or "")
-        return RunOutcome(session_id=session_id, final_response=reply, finish_reason=result.finish_reason)
+        return RunOutcome(session_id=session_id, final_response=reply.last, finish_reason=result.finish_reason,
+                          replies=reply.replies, answered=reply.answered)
 
     def _abort_sync(self, session_id: str, state: _RunState) -> None:
         state.cancel.set()

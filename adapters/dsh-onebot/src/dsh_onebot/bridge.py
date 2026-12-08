@@ -12,7 +12,10 @@ Policy:
   turn of their own, in which she decides herself whether to say something or answer ``[SILENT]``;
   when she is @-ed or poked while a batch is pending, the batch still gets its own turn first;
 - a poke aimed at the bot counts as being addressed;
-- a reply of ``[SILENT]`` (or an empty reply) sends nothing;
+- a reply of ``[SILENT]`` (or an empty reply) sends nothing; a turn can answer more than once (input
+  that arrives while it runs, such as a subagent's message and its "finished" notice, is spliced into
+  its next step): every non-silent answer of the turn is sent, in order, and a ``[SILENT]`` step never
+  cancels an earlier answer of the same turn (see activity.py);
 - the same OneBot event delivered twice (within ``BRIDGE_DEDUP_TTL``) is handled once;
 - a send the OneBot side rejects (``status: failed``, e.g. retcode 1200) is retried
   ``BRIDGE_SEND_RETRIES`` times; a send without answer (timeout) is never resent;
@@ -22,7 +25,9 @@ Policy:
 - an addressed turn (@, poke, private) whose model requests failed after dsh's own retries
   (``finish=error``) or whose run raised is run once more after ``BRIDGE_FAIL_RETRY_DELAY`` seconds;
   when that fails too (or the turn timed out) she answers ``BRIDGE_FALLBACK_TEXT``. Un-@ (judge) turns
-  are not retried: silence is a valid answer there;
+  are not retried: silence is a valid answer there. A ``finish=error`` turn that had already completed
+  answers before the failing step (e.g. the subagent summary, then the "finished" notice's request fails)
+  sends those answers instead — no retry, no fallback, for every kind of turn;
 - ``BRIDGE_SHADOW=1``: nothing is sent; every decision is recorded instead (see shadow.py);
 - ``GET /metrics`` shows per-chat progress for "stuck while the probes are green" (see metrics.py).
 """
@@ -87,8 +92,18 @@ class Attempt:
     """What one run of a turn came to."""
 
     status: str  # ok | error (finish=error) | failed (the run raised) | timeout
-    reply: str = ""
+    reply: str = ""  # her last text (the draft of a silence)
     finish: str | None = None
+    #: What to send, in order; empty = she stayed silent (ok) or nothing completed (error). An ``error``
+    #: attempt with replies is a turn that answered before a later step failed: those answers are sent.
+    replies: tuple[str, ...] = ()
+
+
+def _replies(last: str, replies: tuple[str, ...] | None) -> tuple[str, ...]:
+    """``replies`` as given, or (backends / events without turn structure) derived from the last text."""
+    if replies is not None:
+        return tuple(r.strip() for r in replies if not is_silent(r))
+    return () if is_silent(last) else (last.strip(),)
 
 
 @dataclass(frozen=True)
@@ -361,11 +376,18 @@ class Bridge:
             log.exception("%s: dsh run failed", chat.session_id)
             return Attempt("failed")
         if outcome.finish_reason == "error":
-            # The model route failed after dsh's own request retries (llm-retry); whatever text the run
-            # carries is a diagnostic, never a reply.
+            # The model route failed after dsh's own request retries (llm-retry); the text the SDK reports is
+            # a diagnostic, never a reply. Step answers she completed before the failing step are real
+            # answers, though (dsh records a failed request as assistant/attempt, never assistant/message).
+            kept = _replies("", outcome.answered or ())
+            if kept:
+                log.warning("%s: turn ended with finish=error (model requests failed after dsh's retries) after "
+                            "%d completed answer(s); sending them, no retry or fallback", chat.session_id, len(kept))
+                return Attempt("error", "", outcome.finish_reason, kept)
             log.warning("%s: turn ended with finish=error (model requests failed after dsh's retries)", chat.session_id)
             return Attempt("error", "", outcome.finish_reason)
-        return Attempt("ok", outcome.final_response.strip(), outcome.finish_reason)
+        last = (outcome.final_response or "").strip()
+        return Attempt("ok", last, outcome.finish_reason, _replies(last, outcome.replies))
 
     async def _turn(self, chat: Chat, prompt: str, conn: Connection | None, quote: object, kind: str,
                     covers: tuple[int, ...]) -> None:
@@ -376,7 +398,7 @@ class Bridge:
         async with lock:
             result = await self._attempt(chat, prompt)
             self._count(sid, kind, result)
-            if result.status in ("error", "failed") and addressed:
+            if result.status in ("error", "failed") and addressed and not result.replies:
                 # Hold the Session while waiting, so the retry still answers before later messages.
                 log.warning("%s: %s turn failed (%s); trying once more in %.0fs",
                             sid, kind, result.status, self.settings.fail_retry_delay)
@@ -384,10 +406,10 @@ class Bridge:
                 attempt_no = 2
                 result = await self._attempt(chat, f"{prompt}\n{RETRY_NOTE}")
                 self._count(sid, kind, result)
-                self.metrics.inc("fail_retries_total", result="ok" if result.status == "ok" else "failed")
+                self.metrics.inc("fail_retries_total", result="ok" if result.status == "ok" or result.replies else "failed")
         base = {"chat": sid, "kind": kind, "quote": None if quote is None else str(quote), "input": prompt,
                 "finish": result.finish, "attempt": attempt_no}
-        if result.status != "ok":
+        if result.status != "ok" and not result.replies:
             fallback = self.settings.fallback_text
             if addressed and fallback:
                 log.warning("%s: %s turn failed (%s, attempt %d); answering with the fallback text",
@@ -399,19 +421,22 @@ class Bridge:
                 log.warning("%s: silent (finish=%s, %s turn %s)", sid, result.finish, kind, result.status)
                 self._shadow(decision="error", draft="", **base)
             return
-        if is_silent(result.reply):
+        if not result.replies:
             log.info("%s: silent (finish=%s)", sid, result.finish)
             self._shadow(decision="silent", draft=result.reply, **base)
             self.metrics.handled(sid, covers)  # a deliberate silence is an answer
             return
-        # The inputs are answered only once the OneBot side confirmed the reply: a draft whose send keeps
+        if result.status == "ok" and is_silent(result.reply):
+            log.info("%s: her last step was silent (%r); sending the %d earlier answer(s) of this turn",
+                     sid, result.reply[:40], len(result.replies))
+        # The inputs are answered only once the OneBot side confirmed every reply: a draft whose send keeps
         # failing leaves them pending, so the chat shows up as stalled.
-        if await self._deliver(chat, result.reply, conn, quote, {**base, "decision": "speak"}):
+        if await self._deliver_all(chat, result.replies, conn, quote, base):
             self.metrics.handled(sid, covers, delivered=self.shadow is None)
 
     def _count(self, sid: str, kind: str, result: Attempt) -> None:
         if result.status == "ok":
-            outcome = "silent" if is_silent(result.reply) else "replied"
+            outcome = "replied" if result.replies else "silent"
         else:
             outcome = result.status
         self.metrics.turn_finished(sid, outcome, kind)
@@ -421,6 +446,18 @@ class Bridge:
             return
         self.shadow.write(**record)
         self.metrics.inc("shadow_records_total", decision=str(record.get("decision")))
+
+    async def _deliver_all(self, chat: Chat, replies: tuple[str, ...], conn: Connection | None, quote: object,
+                           base: dict) -> bool:
+        """Send a turn's replies in order (only the first quotes); whether every one of them landed."""
+        landed = True
+        for i, text in enumerate(replies):
+            record = {**base, "decision": "speak"}
+            if len(replies) > 1:
+                record["part"] = f"{i + 1}/{len(replies)}"
+            if not await self._deliver(chat, text, conn, quote if i == 0 else None, record):
+                landed = False
+        return landed
 
     async def _deliver(self, chat: Chat, text: str, conn: Connection | None, quote: object, record: dict) -> bool:
         """Send ``text`` to the chat, or in shadow mode only record that she would have.
@@ -454,7 +491,8 @@ class Bridge:
             return
         base = {"chat": done.session_id, "kind": "unsolicited", "quote": None, "input": done.preview,
                 "finish": None, "attempt": 1, "triggers": list(done.triggers)}
-        if is_silent(done.reply):
+        replies = _replies(done.reply, done.replies)
+        if not replies:
             log.info("%s finished silent", what)
             self.metrics.inc("unsolicited_total", result="silent")
             self._shadow(decision="silent", draft=done.reply, **base)
@@ -463,10 +501,11 @@ class Bridge:
             log.info("%s finished; forwarding disabled (BRIDGE_FORWARD_UNSOLICITED=false)", what)
             self.metrics.inc("unsolicited_total", result="disabled")
             return
-        log.info("%s finished; delivering its reply to the chat", what)
+        log.info("%s finished; delivering its %s to the chat", what,
+                 "reply" if len(replies) == 1 else f"{len(replies)} replies")
         self.metrics.inc("unsolicited_total", result="delivered")
         self.forwarded.append(done)
-        self._spawn(self._deliver(chat, done.reply, None, None, {**base, "decision": "speak"}))
+        self._spawn(self._deliver_all(chat, replies, None, None, base))
 
     # ------------------------------------------------------------------ sending
 

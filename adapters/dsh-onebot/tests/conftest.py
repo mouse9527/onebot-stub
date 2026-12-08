@@ -38,6 +38,13 @@ class FakeBackend:
         if self.delay:
             await asyncio.sleep(self.delay)
         last = text.strip().splitlines()[-1] if text.strip() else ""
+        if "[SUBAGENT-THEN-ERROR]" in text:  # M-668: the summary completed, the step after it ran out of retries
+            return RunOutcome(session_id, "LLM error: 503", "error", answered=("汇总：三个公园点子",))
+        if "[FAIL-THEN-PARTIAL]" in text:  # nothing completed first; the delayed retry answers, then fails a step
+            if session_id not in self.failed_once:
+                self.failed_once.add(session_id)
+                return RunOutcome(session_id, "LLM error: 503", "error", answered=())
+            return RunOutcome(session_id, "LLM error: 503", "error", answered=("重试时写完的回答",))
         if "[FAIL-ME]" in text:  # the model route is down: dsh's own retries exhausted
             return RunOutcome(session_id, "", "error")
         if "[RAISE-ME]" in text:
@@ -47,6 +54,10 @@ class FakeBackend:
             return RunOutcome(session_id, "LLM error: 503", "error")
         if "[SILENT-ME]" in text:
             return RunOutcome(session_id, "[SILENT]", "completed")
+        if "[SUBAGENT-ME]" in text:  # 0.2.3-alpha.3: the summary in one step, [SILENT] to the "finished" notice next
+            return RunOutcome(session_id, "[SILENT]", "completed", replies=("汇总：三个公园点子",))
+        if "[TWO-ANSWERS]" in text:  # one turn that answered twice (e.g. a reminder spliced in after her answer)
+            return RunOutcome(session_id, "第二句", "completed", replies=("第一句", "第二句"))
         if "没有 @ 你" in text:  # judge prompt: speak only when named
             named = any("大肥鱼" in line for line in text.split("---")[0].splitlines()[1:])
             return RunOutcome(session_id, f"我在！{last[:10]}" if named else "[SILENT]", "completed")

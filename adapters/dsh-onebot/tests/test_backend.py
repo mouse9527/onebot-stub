@@ -122,6 +122,20 @@ class FakeSession:
                 raise self._closed_error()
             if "LATE" in text:  # ignores the shutdown and still answers, after the deadline
                 time.sleep(float(text.rsplit(" ", 1)[-1]))
+            if "ANSWER-THEN-ERROR" in text:  # M-668: a step answer, then the next step's requests fail
+                def message(body):
+                    return {"role": "assistant", "content": [{"type": "text", "text": body}]}
+                events = [
+                    {"type": "turn/start", "data": {"turn": 1}},
+                    {"type": "user/message", "data": {"message": {"role": "user", "source": {"kind": "user"},
+                                                                  "content": [{"type": "text", "text": text}]}}},
+                    {"type": "assistant/message", "data": {"message": message("汇总写好了")}},
+                    {"type": "user/message", "data": {"message": {"role": "user", "source": {"kind": "subagent-settled"},
+                                                                  "content": [{"type": "text", "text": "finished"}]}}},
+                    {"type": "assistant/attempt", "data": {"turn": 1, "step": 2}},
+                    {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": "error", "error": {"code": "503"}}}},
+                ]
+                return SimpleNamespace(final_response="LLM error: 503", finish_reason="error", events=events)
             return SimpleNamespace(final_response=f"收到：{text.strip().splitlines()[-1][-20:]}",
                                    finish_reason="completed")
         finally:
@@ -261,3 +275,14 @@ async def test_notifications_reach_listeners_per_runtime(runtime, backend_factor
             break
         await asyncio.sleep(0.01)
     assert got[-1] == ("session.status", {"sessionId": "x", "status": "idle"})
+
+
+async def test_failed_run_reports_the_answers_completed_before_the_failing_step(runtime, backend_factory):
+    """M-668: the SDK's text of a finish=error run is a diagnostic; the completed step answer is kept apart."""
+    backend = await backend_factory(run_timeout=5)
+    outcome = await backend.run("qq-private-1", "[QQ 私聊]\nANSWER-THEN-ERROR")
+    assert outcome.finish_reason == "error"
+    assert outcome.answered == ("汇总写好了",)
+    assert "LLM error" not in "".join(outcome.answered)
+    plain = await backend.run("qq-private-1", "[QQ 私聊]\nhello")
+    assert plain.answered in (None, ())  # no turn structure: nothing counts as completed

@@ -19,6 +19,16 @@ The current turn's input is every user message after the last assistant message.
 - ``PERSONA-READ`` → a call of the ``get_my_persona`` MCP tool; after its result → ``PERSONA-RESULT <result>``;
 - ``PERSONA-EDIT`` → a call of ``edit_my_persona`` when that tool is offered (``PERSONA-EDITED <result>``
   after it), otherwise ``NO-EDIT-TOOL`` (shadow mode must not offer it);
+- ``SUBAGENT-ME`` (M-668, the ai-poc 6.2 (d) turn of dsh 0.2.3-alpha.3) → the parent calls ``subagent``
+  with a ``CHILD-TASK`` prompt, then ``wait_agent``. The child (its request carries ``CHILD-TASK``) reports
+  through ``send_message`` to ``lead`` (``CHILD-RESULT ...``), then ends with the same text after
+  ``CHILD_FINISH_DELAY`` seconds. ``wait_agent`` returns on the relayed ``agent-message``; the parent's
+  summary (``SUBAGENT-SUMMARY <result>``) takes ``SUMMARY_DELAY`` seconds, so the child's ``subagent-settled``
+  notice is spliced into the parent's next step of the same turn, which she answers with ``[SILENT]`` — the
+  shape and timing of the real run. Without the tools: ``NO-SUBAGENT-TOOL``;
+- ``SUBAGENT-ERR`` next to ``SUBAGENT-ME`` (review of PR #8) → the same turn, but once the summary is written the
+  step answering the "finished" notice gets HTTP 503 every time: dsh's retries run out and the turn ends with
+  ``finish=error`` after the summary;
 - anything else → ``好的，收到：<last line of the bridge prompt>``.
 
 dsh's own time readings (``time-context``) are not inputs and are left out of all of the above (one
@@ -32,6 +42,7 @@ Usage: python fake_llm.py --port 4000 --log requests.jsonl
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import re
 import time
@@ -42,6 +53,14 @@ from pathlib import Path
 from aiohttp import web
 
 MODEL = "poc-model"
+
+#: Seconds before the child's final answer: its "finished" notice must reach the parent after the parent's
+#: summary step started (else both arrive in one step) ...
+CHILD_FINISH_DELAY = 1.5
+#: ... and before that step ended (else the turn is over and the notice opens a turn of its own). In the
+#: ai-poc run the notice came 1.6 s after the relay, while the 2.5 s summary request was in flight.
+SUMMARY_DELAY = 5.0
+CHILD_RESULT = "CHILD-RESULT 1. 野餐拼盘交换 2. 公园寻宝拍照赛 3. 飞盘加落日散步"
 
 
 def _text(content) -> str:
@@ -138,10 +157,55 @@ def _judge(text: str) -> str:
     return "我在呢，叫我啦？" if any("大肥鱼" in line for line in new) else "[SILENT]"
 
 
+def _tool(tools: list[str], name: str) -> str | None:
+    return next((t for t in tools if t == name or (t and t.endswith("__" + name))), None)
+
+
+def subagent_flow(messages: list[dict], tools: list[str]) -> str | dict | None:
+    """The M-668 subagent turn (see the module doc), or None when this request is not part of it."""
+    users = [_text(m.get("content")) for m in messages if m.get("role") == "user"]
+    child = any("CHILD-TASK" in u for u in users)
+    if not child and not any("SUBAGENT-ME" in u for u in users):
+        return None
+    last = messages[-1] if messages else {}
+    if child:
+        if last.get("role") == "tool" and last_tool_call(messages).endswith("send_message"):
+            return {"sleep": CHILD_FINISH_DELAY, "text": CHILD_RESULT}
+        if last.get("role") == "user":
+            send = _tool(tools, "send_message")
+            return {"name": send, "arguments": {"agent": "lead", "message": CHILD_RESULT}} if send else CHILD_RESULT
+        return CHILD_RESULT
+    if last.get("role") == "tool":
+        called = last_tool_call(messages)
+        if called.endswith("subagent"):
+            wait = _tool(tools, "wait_agent")
+            return {"name": wait, "arguments": {"timeout_ms": 60000}} if wait else "NO-SUBAGENT-TOOL wait_agent"
+        if called.endswith("wait_agent"):
+            return "WAITED-WITHOUT-RESULT"
+        return None
+    inputs = turn_inputs(messages)
+    joined = "\n".join(inputs)
+    if "CHILD-RESULT" in joined:
+        result = joined[joined.index("CHILD-RESULT") + len("CHILD-RESULT"):].strip().splitlines()[0]
+        return {"sleep": SUMMARY_DELAY, "text": "SUBAGENT-SUMMARY 汇总：" + result}
+    if "finished and will do no further work" in joined or "Background subagent" in joined:
+        return "[SILENT]"
+    if any("SUBAGENT-ME" in t for t in inputs):
+        spawn = _tool(tools, "subagent")
+        if not spawn:
+            return "NO-SUBAGENT-TOOL subagent"
+        return {"name": spawn, "arguments": {"description": "想周末公园点子",
+                                             "prompt": "CHILD-TASK 想三个周末在公园能玩的点子，用 send_message 发给我"}}
+    return None
+
+
 def reply_for(messages: list[dict], tools: list[str] | None = None) -> str | dict:
-    """Text to answer with, or a dict describing one tool call."""
+    """Text to answer with, or a dict describing one tool call (or ``{"sleep": s, "text": t}``)."""
     tools = tools or []
     messages = [m for m in messages if not is_reading(m)]
+    flow = subagent_flow(messages, tools)
+    if flow is not None:
+        return flow
     schedule_tool = next((t for t in tools if t and t.endswith("schedule_create")), None)
     if messages and messages[-1].get("role") == "tool":
         started = step_inputs(messages)
@@ -197,13 +261,19 @@ def reply_for(messages: list[dict], tools: list[str] | None = None) -> str | dic
 
 
 def unavailable(messages: list[dict]) -> bool:
-    """Whether this request fails with 503 (see LLM-DOWN / LLM-FLAKY above).
+    """Whether this request fails with 503 (see LLM-DOWN / LLM-FLAKY / SUBAGENT-ERR above).
 
     Only the latest bridge prompt counts: a turn that failed leaves its prompt in the Session without an
     assistant answer, and it must not take down the later turns of that chat. The bridge's delayed retry
     is one prompt that repeats the message and adds the retry note.
     """
-    prompt = bridge_prompt(step_inputs([m for m in messages if not is_reading(m)]))
+    inputs_only = [m for m in messages if not is_reading(m)]
+    if (any("SUBAGENT-ERR" in _text(m.get("content")) for m in inputs_only if m.get("role") == "user")
+            and any(m.get("role") == "assistant" and _text(m.get("content")).startswith("SUBAGENT-SUMMARY")
+                    for m in inputs_only)
+            and any("Background subagent" in t for t in turn_inputs(inputs_only))):
+        return True
+    prompt = bridge_prompt(step_inputs(inputs_only))
     if "LLM-DOWN" in prompt:
         return True
     return "LLM-FLAKY" in prompt and "这是重试" not in prompt
@@ -233,6 +303,9 @@ def build_app(log_path: Path) -> web.Application:
             return web.json_response({"error": {"message": "fake upstream unavailable", "type": "service_unavailable",
                                                 "code": 503}}, status=503)
         answer = reply_for(messages, tools)
+        if isinstance(answer, dict) and "sleep" in answer:
+            await asyncio.sleep(answer["sleep"])
+            answer = answer["text"]
         call = answer if isinstance(answer, dict) else None
         text = "" if call else answer
         entry = {
