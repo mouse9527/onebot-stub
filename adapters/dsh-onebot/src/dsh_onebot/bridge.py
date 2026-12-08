@@ -25,7 +25,9 @@ Policy:
 - an addressed turn (@, poke, private) whose model requests failed after dsh's own retries
   (``finish=error``) or whose run raised is run once more after ``BRIDGE_FAIL_RETRY_DELAY`` seconds;
   when that fails too (or the turn timed out) she answers ``BRIDGE_FALLBACK_TEXT``. Un-@ (judge) turns
-  are not retried: silence is a valid answer there;
+  are not retried: silence is a valid answer there. A ``finish=error`` turn that had already completed
+  answers before the failing step (e.g. the subagent summary, then the "finished" notice's request fails)
+  sends those answers instead — no retry, no fallback, for every kind of turn;
 - ``BRIDGE_SHADOW=1``: nothing is sent; every decision is recorded instead (see shadow.py);
 - ``GET /metrics`` shows per-chat progress for "stuck while the probes are green" (see metrics.py).
 """
@@ -92,7 +94,9 @@ class Attempt:
     status: str  # ok | error (finish=error) | failed (the run raised) | timeout
     reply: str = ""  # her last text (the draft of a silence)
     finish: str | None = None
-    replies: tuple[str, ...] = ()  # what to send, in order; empty = she stayed silent
+    #: What to send, in order; empty = she stayed silent (ok) or nothing completed (error). An ``error``
+    #: attempt with replies is a turn that answered before a later step failed: those answers are sent.
+    replies: tuple[str, ...] = ()
 
 
 def _replies(last: str, replies: tuple[str, ...] | None) -> tuple[str, ...]:
@@ -372,8 +376,14 @@ class Bridge:
             log.exception("%s: dsh run failed", chat.session_id)
             return Attempt("failed")
         if outcome.finish_reason == "error":
-            # The model route failed after dsh's own request retries (llm-retry); whatever text the run
-            # carries is a diagnostic, never a reply.
+            # The model route failed after dsh's own request retries (llm-retry); the text the SDK reports is
+            # a diagnostic, never a reply. Step answers she completed before the failing step are real
+            # answers, though (dsh records a failed request as assistant/attempt, never assistant/message).
+            kept = _replies("", outcome.answered or ())
+            if kept:
+                log.warning("%s: turn ended with finish=error (model requests failed after dsh's retries) after "
+                            "%d completed answer(s); sending them, no retry or fallback", chat.session_id, len(kept))
+                return Attempt("error", "", outcome.finish_reason, kept)
             log.warning("%s: turn ended with finish=error (model requests failed after dsh's retries)", chat.session_id)
             return Attempt("error", "", outcome.finish_reason)
         last = (outcome.final_response or "").strip()
@@ -388,7 +398,7 @@ class Bridge:
         async with lock:
             result = await self._attempt(chat, prompt)
             self._count(sid, kind, result)
-            if result.status in ("error", "failed") and addressed:
+            if result.status in ("error", "failed") and addressed and not result.replies:
                 # Hold the Session while waiting, so the retry still answers before later messages.
                 log.warning("%s: %s turn failed (%s); trying once more in %.0fs",
                             sid, kind, result.status, self.settings.fail_retry_delay)
@@ -396,10 +406,10 @@ class Bridge:
                 attempt_no = 2
                 result = await self._attempt(chat, f"{prompt}\n{RETRY_NOTE}")
                 self._count(sid, kind, result)
-                self.metrics.inc("fail_retries_total", result="ok" if result.status == "ok" else "failed")
+                self.metrics.inc("fail_retries_total", result="ok" if result.status == "ok" or result.replies else "failed")
         base = {"chat": sid, "kind": kind, "quote": None if quote is None else str(quote), "input": prompt,
                 "finish": result.finish, "attempt": attempt_no}
-        if result.status != "ok":
+        if result.status != "ok" and not result.replies:
             fallback = self.settings.fallback_text
             if addressed and fallback:
                 log.warning("%s: %s turn failed (%s, attempt %d); answering with the fallback text",
@@ -416,7 +426,7 @@ class Bridge:
             self._shadow(decision="silent", draft=result.reply, **base)
             self.metrics.handled(sid, covers)  # a deliberate silence is an answer
             return
-        if is_silent(result.reply):
+        if result.status == "ok" and is_silent(result.reply):
             log.info("%s: her last step was silent (%r); sending the %d earlier answer(s) of this turn",
                      sid, result.reply[:40], len(result.replies))
         # The inputs are answered only once the OneBot side confirmed every reply: a draft whose send keeps

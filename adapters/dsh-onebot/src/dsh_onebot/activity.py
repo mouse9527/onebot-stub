@@ -27,6 +27,12 @@ step). ``[SILENT]`` only means "nothing to add to this step", so the turn's repl
 non-silent step answers, in order; an identical answer repeated right after itself is sent once.
 Text that accompanies a tool call is narration on the way to an answer and is never sent, unless
 the turn ends without any step answer (then its last assistant text is used, as before).
+
+A later step can also fail: the model requests of the step answering the "finished" notice run out of
+dsh's retries and the turn ends with ``finish=error``. dsh writes a failed request as
+``assistant/attempt``, never as ``assistant/message``, so the step answers recorded before it are
+complete answers; :meth:`Turn.answered` lists them (without the last-text fallback, which on a failed
+turn may be narration) and the bridge still sends them instead of retrying or answering the fallback text.
 """
 
 from __future__ import annotations
@@ -85,6 +91,17 @@ def is_bridge_input(message: dict | None) -> bool:
     return source_kind(message) in (None, "user") and message_text(message).lstrip().startswith(BRIDGE_PREFIX)
 
 
+def _said(texts: list[str]) -> tuple[str, ...]:
+    """Non-silent texts in order, an identical text repeated right after itself kept once."""
+    out: list[str] = []
+    for text in texts:
+        text = text.strip()
+        if is_silent(text) or (out and out[-1] == text):
+            continue
+        out.append(text)
+    return tuple(out)
+
+
 @dataclass
 class Turn:
     bridge: bool = False  # consumed at least one bridge prompt
@@ -100,14 +117,11 @@ class Turn:
 
     def replies(self) -> tuple[str, ...]:
         """What she said in this turn, in order; empty when she stayed silent (see the module doc)."""
-        said = self.answers if self.answers else [self.reply or ""]
-        out: list[str] = []
-        for text in said:
-            text = text.strip()
-            if is_silent(text) or (out and out[-1] == text):
-                continue
-            out.append(text)
-        return tuple(out)
+        return _said(self.answers if self.answers else [self.reply or ""])
+
+    def answered(self) -> tuple[str, ...]:
+        """Her completed non-silent step answers only (no last-text fallback): what a failed turn still said."""
+        return _said(self.answers)
 
     def consume(self, message: dict | None) -> None:
         kind = source_kind(message)
@@ -135,6 +149,13 @@ class Unsolicited:
     preview: str
     #: What to send, in order; empty = she stayed silent. ``None``: derive it from ``reply``.
     replies: tuple[str, ...] | None = None
+
+
+def _end_kind(data: Any) -> str | None:
+    """``reason.kind`` of a turn/end event (``completed``, ``error``, ``aborted``, ...)."""
+    reason = data.get("reason") if isinstance(data, dict) else None
+    kind = reason.get("kind") if isinstance(reason, dict) else None
+    return kind if isinstance(kind, str) else None
 
 
 class TurnTracker:
@@ -169,8 +190,9 @@ class TurnTracker:
         elif kind == "turn/end":
             del self._turns[session_id]
             if turn.unsolicited:
-                return Unsolicited(session_id, (turn.reply or "").strip(), tuple(turn.triggers), turn.preview,
-                                   turn.replies())
+                # a failed turn says only what it completed (its last text may be narration of a tool call)
+                said = turn.answered() if _end_kind(data) == "error" else turn.replies()
+                return Unsolicited(session_id, (turn.reply or "").strip(), tuple(turn.triggers), turn.preview, said)
         return None
 
 
@@ -180,6 +202,9 @@ class Reply:
 
     last: str  # text of its last assistant message (the draft of a silence)
     replies: tuple[str, ...]  # what to send, in order (empty = she stayed silent)
+    #: Her completed step answers only (see :meth:`Turn.answered`): what to send when the run ended with
+    #: ``finish=error``. Empty without turn structure (the SDK's text of a failed run is a diagnostic).
+    answered: tuple[str, ...] = ()
 
 
 def _fallback(text: str) -> Reply:
@@ -220,4 +245,4 @@ def bridge_reply(events: list[dict], fallback: str) -> Reply:
         found = turn
     if not seen_turn or found is None:
         return _fallback(fallback)
-    return Reply(found.reply or "", found.replies())
+    return Reply(found.reply or "", found.replies(), found.answered())

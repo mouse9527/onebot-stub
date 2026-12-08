@@ -41,7 +41,8 @@ dsh 自己先按 `llm-retry` 重试模型请求（`llm-pi-ai` 路由没配 `retr
 | 被叫到（@、戳一戳、私聊），`finish=error` 或运行抛异常（如运行时连续两次断开） | 记 WARNING；**持有该 Session 的锁**等 `BRIDGE_FAIL_RETRY_DELAY` 秒（默认 30），把同一提示词末尾加一行「（上一条刚才没能回复出去，这是重试。）」再跑一次；成功就照常回复（带引用）；仍失败就回 `BRIDGE_FALLBACK_TEXT`（默认「刚刚走神了，等下再回你」，引用原消息；设为空串则不回） |
 | 被叫到，单轮超时（`DSH_RUN_TIMEOUT`） | 不再重试（一次超时已经花掉了整个时间预算），直接回兜底句 |
 | 未 @ 的 judge 批次失败 | 不重试、不兜底（沉默本来就是合法回答），记 WARNING `silent (finish=error, judge turn error)` |
-| 定时提醒等非桥发起的轮 | 不变（运行时自己的轮，桥只转发结果） |
+| 任何一轮以 `finish=error` 结束，但失败那一步之前她已经写完了回答（M-668：汇总写好，回应「子 agent 已结束」通知的那一步模型请求重试耗尽） | **照常发已写完的回答**（规则同「一轮里回答了不止一次」，只算已完成的步骤回答，不沿用最后一条文字），不重试、不兜底；记 WARNING `turn ended with finish=error ... after N completed answer(s); sending them, no retry or fallback`。dsh 把失败的请求记成 `assistant/attempt`、从不记成 `assistant/message`，所以这些回答都是完整的。这一轮在 `turns_total` 里仍记 `outcome="error"`、计入 `error_streak` |
+| 定时提醒等非桥发起的轮 | 运行时自己的轮，桥只转发结果；以 `finish=error` 结束时只转发已写完的步骤回答（不转发工具调用旁的旁白） |
 
 失败的那一轮的提示词留在 dsh 会话历史里，所以重试那轮她能看到两遍同一条消息（第二遍标明是重试）。
 
@@ -125,6 +126,8 @@ ai-poc 在 dsh 0.2.3-alpha.3 上回归 6.2 (d) 时，她派子 agent、`wait_age
 适配器现在按上表「一轮里回答了不止一次」的规则取回复，不 fork dsh。走到这种情况时桥会记一行 INFO：`<session>: her last step was silent ('[SILENT]'); sending the 1 earlier answer(s) of this turn`。
 
 e2e 的 `e2e/subagent.yaml` 按真实那一轮的形状和时序走（假模型让子 agent 用 `send_message` 回报，汇总那一步故意慢于子 agent 结束，使结束通知落在同一轮的下一步），断言：`subagent` / `wait_agent` / `send_message` 各调用一次，结束通知作为单独输入被回 `[SILENT]`，桥日志里出现上面那行，汇总送达私聊**恰好一次**。
+
+同一场景里还有一条「汇总写好之后，回应结束通知的那一步模型一直 503」（`SUBAGENT-ERR`，私聊 20005；dsh 重试约 15 秒后这一轮以 `finish=error` 结束），断言：汇总送达**恰好一次**，桥没有延迟重试、没有发兜底句，桥日志里有上面那行 WARNING。
 
 ## 取时间工具（M-663）
 

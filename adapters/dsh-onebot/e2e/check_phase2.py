@@ -17,7 +17,9 @@ Exit 1 on failure; appends a markdown summary to $GITHUB_STEP_SUMMARY when set.
 - subagent: e2e/subagent.yaml (M-668) — she spawns a subagent and waits for it; the child reports through
            send_message; her summary reaches the private chat exactly once although the same turn then
            answered the subagent's "finished" notice with [SILENT] (the bridge log shows that shape, so the
-           run really covered the dsh 0.2.3-alpha.3 regression).
+           run really covered the dsh 0.2.3-alpha.3 regression). Second chat (private 20005, ``SUBAGENT-ERR``):
+           the step answering the notice gets 503 until dsh gives up (finish=error); the summary still arrives
+           exactly once, with no delayed retry and no fallback text.
 """
 
 from __future__ import annotations
@@ -145,15 +147,19 @@ def main() -> int:
             failures.append(f"expected the two-minute reminder once in private 20003, got {len(reminders)}")
     elif args.mode == "subagent":
         where = ("private", 20004)
+
+        def erring(r: dict) -> bool:  # a request of the SUBAGENT-ERR parent (private 20005)
+            return any("SUBAGENT-ERR" in t for t in r.get("user_texts") or [])
+
         ok = [r for r in requests if r.get("status") == 200]
         called = [str((r.get("tool_call") or {}).get("name") or "") for r in ok]
-        for tool in ("subagent", "wait_agent", "send_message"):
+        for tool in ("subagent", "wait_agent", "send_message"):  # one subagent flow per chat
             n = sum(1 for c in called if c == tool or c.endswith("__" + tool))
             notes.append(f"{tool} calls by the model: {n}")
-            if n != 1:
-                failures.append(f"expected one {tool} call, got {n}")
-        summaries = [r for r in ok if (r.get("reply") or "").startswith("SUBAGENT-SUMMARY")]
-        notices = [r for r in ok if any("Background subagent" in t for t in r.get("turn_inputs") or [])]
+            if n != 2:
+                failures.append(f"expected two {tool} calls (one per chat), got {n}")
+        summaries = [r for r in ok if (r.get("reply") or "").startswith("SUBAGENT-SUMMARY") and not erring(r)]
+        notices = [r for r in ok if any("Background subagent" in t for t in r.get("turn_inputs") or []) and not erring(r)]
         notes.append(f"summary requests: {len(summaries)}; requests answering the finished notice: "
                      f"{[r.get('reply') for r in notices]}")
         if len(summaries) != 1:
@@ -174,6 +180,32 @@ def main() -> int:
         if not same_turn:
             failures.append("the run did not reproduce the regression shape (summary, then [SILENT] to the notice in "
                             "the same turn); check the fake model's CHILD_FINISH_DELAY / SUMMARY_DELAY timing")
+        # -- private 20005: the summary is written, then the notice step fails (finish=error)
+        where_err = ("private", 20005)
+        err_summaries = [r for r in ok if erring(r) and (r.get("reply") or "").startswith("SUBAGENT-SUMMARY")]
+        failed_notice = [r for r in requests if erring(r) and r.get("status") == 503
+                         and any("Background subagent" in t for t in r.get("turn_inputs") or [])]
+        notes.append(f"20005: summary requests {len(err_summaries)}; 503 answers to the finished notice {len(failed_notice)}")
+        if len(err_summaries) != 1:
+            failures.append(f"20005: expected her to write the summary once, got {len(err_summaries)}")
+        if not failed_notice:
+            failures.append("20005: the step answering the finished notice never failed (shape not reproduced)")
+        delivered_err = sends_with("SUBAGENT-SUMMARY", where_err, ok_only=True)
+        notes.append(f"summaries delivered to private 20005: {len(delivered_err)}")
+        if len(delivered_err) != 1:
+            failures.append(f"20005: expected the summary exactly once, got {len(delivered_err)}")
+        others = [s.get("text") for s in sends if chat(s.get("chat")) == where_err and "SUBAGENT-SUMMARY" not in (s.get("text") or "")]
+        if others:
+            failures.append(f"20005: something other than the summary was sent (fallback?): {others}")
+        kept = [line for line in log.splitlines() if "qq-private-20005: turn ended with finish=error" in line
+                and "completed answer(s); sending them" in line]
+        retried = [line for line in log.splitlines() if "qq-private-20005" in line
+                   and ("trying once more" in line or "fallback text" in line)]
+        notes.append(f"bridge 20005: {kept[0].split(' WARNING ')[-1] if kept else 'no finish=error-with-answers line'}")
+        if not kept:
+            failures.append("20005: the bridge did not log sending the completed answers of a finish=error turn")
+        if retried:
+            failures.append(f"20005: the bridge retried or fell back although the summary was complete: {retried}")
     else:
         reminders = sends_with("REMINDER-FIRED", ("private", 20002), ok_only=True)
         notes.append(f"reminders delivered after the restart: {len(reminders)}")

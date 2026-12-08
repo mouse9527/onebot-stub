@@ -26,6 +26,9 @@ The current turn's input is every user message after the last assistant message.
   summary (``SUBAGENT-SUMMARY <result>``) takes ``SUMMARY_DELAY`` seconds, so the child's ``subagent-settled``
   notice is spliced into the parent's next step of the same turn, which she answers with ``[SILENT]`` — the
   shape and timing of the real run. Without the tools: ``NO-SUBAGENT-TOOL``;
+- ``SUBAGENT-ERR`` next to ``SUBAGENT-ME`` (review of PR #8) → the same turn, but once the summary is written the
+  step answering the "finished" notice gets HTTP 503 every time: dsh's retries run out and the turn ends with
+  ``finish=error`` after the summary;
 - anything else → ``好的，收到：<last line of the bridge prompt>``.
 
 dsh's own time readings (``time-context``) are not inputs and are left out of all of the above (one
@@ -258,13 +261,19 @@ def reply_for(messages: list[dict], tools: list[str] | None = None) -> str | dic
 
 
 def unavailable(messages: list[dict]) -> bool:
-    """Whether this request fails with 503 (see LLM-DOWN / LLM-FLAKY above).
+    """Whether this request fails with 503 (see LLM-DOWN / LLM-FLAKY / SUBAGENT-ERR above).
 
     Only the latest bridge prompt counts: a turn that failed leaves its prompt in the Session without an
     assistant answer, and it must not take down the later turns of that chat. The bridge's delayed retry
     is one prompt that repeats the message and adds the retry note.
     """
-    prompt = bridge_prompt(step_inputs([m for m in messages if not is_reading(m)]))
+    inputs_only = [m for m in messages if not is_reading(m)]
+    if (any("SUBAGENT-ERR" in _text(m.get("content")) for m in inputs_only if m.get("role") == "user")
+            and any(m.get("role") == "assistant" and _text(m.get("content")).startswith("SUBAGENT-SUMMARY")
+                    for m in inputs_only)
+            and any("Background subagent" in t for t in turn_inputs(inputs_only))):
+        return True
+    prompt = bridge_prompt(step_inputs(inputs_only))
     if "LLM-DOWN" in prompt:
         return True
     return "LLM-FLAKY" in prompt and "这是重试" not in prompt

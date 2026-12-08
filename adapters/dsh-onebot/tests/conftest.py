@@ -38,6 +38,13 @@ class FakeBackend:
         if self.delay:
             await asyncio.sleep(self.delay)
         last = text.strip().splitlines()[-1] if text.strip() else ""
+        if "[SUBAGENT-THEN-ERROR]" in text:  # M-668: the summary completed, the step after it ran out of retries
+            return RunOutcome(session_id, "LLM error: 503", "error", answered=("汇总：三个公园点子",))
+        if "[FAIL-THEN-PARTIAL]" in text:  # nothing completed first; the delayed retry answers, then fails a step
+            if session_id not in self.failed_once:
+                self.failed_once.add(session_id)
+                return RunOutcome(session_id, "LLM error: 503", "error", answered=())
+            return RunOutcome(session_id, "LLM error: 503", "error", answered=("重试时写完的回答",))
         if "[FAIL-ME]" in text:  # the model route is down: dsh's own retries exhausted
             return RunOutcome(session_id, "", "error")
         if "[RAISE-ME]" in text:

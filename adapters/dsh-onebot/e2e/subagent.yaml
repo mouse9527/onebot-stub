@@ -3,6 +3,8 @@
 # 假模型（e2e/fake_llm.py SUBAGENT-ME）按真实那一轮的形状和时序走：父会话 subagent → wait_agent；子会话
 # send_message 给 lead 后结束；父会话收到转发写汇总（SUBAGENT-SUMMARY），结束通知在同一轮下一步到达 → [SILENT]。
 # 由 e2e/check_phase2.py --mode subagent 断言：汇总送达且只发一次，且确实走到了「同一轮里最后一步沉默」。
+# 第二条（审查 PR #8）：同样的流程，但汇总写好后，回应结束通知的那一步模型一直 503（SUBAGENT-ERR），dsh 重试
+# 约 15 秒后这一轮以 finish=error 结束；断言汇总仍送达恰好一次，桥不延迟重试、不发兜底句。
 name: dsh-onebot-e2e-subagent
 bot: {self_id: 10000, nickname: 大肥鱼}
 message_format: array
@@ -12,6 +14,7 @@ connection: {lifecycle: true, lifecycle_delay: 0s}
 world:
   friends:
     - {user_id: 20004, nickname: 小周}
+    - {user_id: 20005, nickname: 小吴}
 
 events:
   - id: subagent-summary
@@ -21,3 +24,12 @@ events:
     should_reply: true
     timeout: 90
     at: 1s
+
+  - id: subagent-summary-then-error
+    kind: private_message
+    user_id: 20005
+    text: SUBAGENT-ME SUBAGENT-ERR 帮个忙：派一个子 agent 去想三个周末在公园能玩的点子，等它回来后你汇总一下告诉我
+    should_reply: true
+    after_reply: subagent-summary
+    timeout: 90
+    delay: 2s
