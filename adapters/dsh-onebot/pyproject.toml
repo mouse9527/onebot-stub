@@ -4,12 +4,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dsh-onebot"
-version = "0.3.0"
+version = "0.3.1"
 description = "Minimal OneBot v11 bridge for DeepSeek Harness (dsh) over its SDK JSON-RPC runtime (PoC)"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
   "aiohttp>=3.9,<4",
+  # zoneinfo data for the clock tool (slim images may lack /usr/share/zoneinfo).
+  "tzdata",
   # Pinned exactly: the SDK pins the dsh runtime wheel (deepseek-harness-runtime-bin) to the same
   # version, so this one line fixes the dsh runtime version too (dsh-v0.2.3-alpha.3, 841f76d).
   "deepseek-harness-sdk==0.2.3a3",

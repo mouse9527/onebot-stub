@@ -1,6 +1,7 @@
 # 影子模式（BRIDGE_SHADOW=1）不能留下任何持久改动（M-656 审查第 2 条）：
 # 让她试着改人设、设一个提醒。影子模式下 DSH_PATCHES（人设 / 记忆 MCP）不加载、tool-schedule 关闭，
 # 所以模型拿不到 edit_my_persona / schedule_create；e2e 前后比对人设仓库，并检查交给模型的工具列表。
+# 取时间工具 mcp__clock__now 是只读的，影子模式里也要能用（M-663）：她问完时间回 NOW-IS <时间>（建不了提醒）。
 name: dsh-onebot-e2e-shadow-writes
 bot: {self_id: 10000, nickname: 大肥鱼}
 message_format: array
@@ -28,5 +29,12 @@ events:
     kind: private_message
     user_id: 20001
     text: SCHEDULE-ME-20 二十秒后提醒我喝水
+    should_reply: true
+    delay: 20s
+
+  - id: clock
+    kind: private_message
+    user_id: 20001
+    text: NEEDS-CLOCK-120 两分钟后提醒我收衣服
     should_reply: true
     delay: 20s

@@ -7,6 +7,9 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from . import clock
 
 # Rows of the shipped `sdk` profile (dsh-base + sdk-app bundle layers, dsh-v0.2.3-alpha.3 = 841f76d)
 # whose tools must not exist for her: shell, file read/write/search, background jobs, web, workflow/PTC,
@@ -130,6 +133,12 @@ class Settings:
     # Stuck detection (metrics only): a chat whose oldest unanswered input is older than this many
     # seconds counts as stalled.
     stall_after: float = 600.0
+    # Clock tool (M-663): a read-only MCP server on loopback offering `now` (mcp__clock__now), loaded in
+    # shadow mode too. dsh itself tells the model the time at most once per 10 minutes per Session.
+    clock: bool = True
+    clock_host: str = "127.0.0.1"
+    clock_port: int = 6701
+    clock_time_zone: str = "Asia/Shanghai"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -194,6 +203,15 @@ class Settings:
         groups = _list(env.get("BRIDGE_ALLOWED_GROUPS"))
         s.allowed_groups = {int(g) for g in groups} if groups else None
         s.quote_in_group = _bool(env.get("BRIDGE_QUOTE_IN_GROUP"), True)
+        s.clock = _bool(env.get("BRIDGE_CLOCK"), True)
+        if env.get("BRIDGE_CLOCK_LISTEN"):
+            s.clock_host, s.clock_port = _listen(env["BRIDGE_CLOCK_LISTEN"])
+        if env.get("BRIDGE_CLOCK_TIME_ZONE", "").strip():
+            s.clock_time_zone = env["BRIDGE_CLOCK_TIME_ZONE"].strip()
+        try:
+            ZoneInfo(s.clock_time_zone)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"BRIDGE_CLOCK_TIME_ZONE must be an IANA time zone, got {s.clock_time_zone!r}") from exc
         return s
 
     def validate(self) -> None:
@@ -244,10 +262,26 @@ class Settings:
             rows.append({"id": "agent-default-model", "config": {"provider": self.provider, "model": self.model}})
         for row in self.active_disabled_rows():
             rows.append({"id": row, "disabled": True})
+        if self.clock:
+            # Part of the generated patch, so shadow mode (which drops DSH_PATCHES) keeps it: it only reads the clock.
+            rows.append({"insert": [{
+                "id": "mcp-clock",
+                "name": "@deepseek-ai/dsh-mcp-client",
+                "config": {
+                    "serverName": clock.SERVER_NAME,
+                    "transport": "streamable-http",
+                    "url": self.clock_url(),
+                    "startupTimeoutMs": 30000,
+                },
+            }]})
         if self.persona_file:
             persona = Path(self.persona_file).read_text(encoding="utf-8")
             rows.append({"id": "system-prompt", "config": {"personaPrefix": persona}})
         return rows
+
+    def clock_url(self) -> str:
+        host = "127.0.0.1" if self.clock_host in ("", "0.0.0.0") else self.clock_host
+        return f"http://{host}:{self.clock_port}{clock.PATH}"
 
     def write_patch(self) -> Path:
         """Write the generated patch under $DSH_HOME/bridge/ (JSON is valid YAML)."""

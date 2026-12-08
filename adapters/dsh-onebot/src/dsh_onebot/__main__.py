@@ -12,6 +12,7 @@ from aiohttp import web
 
 from .backend import DshBackend
 from .bridge import Bridge
+from .clock import ClockServer
 from .config import Settings
 
 log = logging.getLogger("dsh_onebot")
@@ -38,6 +39,15 @@ async def serve(settings: Settings) -> None:
     site = web.TCPSite(runner, settings.listen_host, settings.listen_port)
     await site.start()
     log.info("OneBot reverse WS listening on ws://%s:%d%s", settings.listen_host, settings.listen_port, settings.ws_path)
+    clock_runner = None
+    if settings.clock:
+        # Up before dsh starts: its MCP client connects to the clock during initialization.
+        clock = ClockServer(settings.clock_time_zone, version=bridge.metrics.info.get("version", "0"),
+                            on_call=lambda: bridge.metrics.inc("clock_calls_total"))
+        clock_runner = web.AppRunner(clock.app(), access_log=None)
+        await clock_runner.setup()
+        await web.TCPSite(clock_runner, settings.clock_host, settings.clock_port).start()
+        log.info("clock tool (MCP) listening on %s (time zone %s)", settings.clock_url(), settings.clock_time_zone)
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -52,6 +62,8 @@ async def serve(settings: Settings) -> None:
     starter.cancel()
     await runner.cleanup()
     await backend.close()
+    if clock_runner is not None:
+        await clock_runner.cleanup()
 
 
 def main() -> None:

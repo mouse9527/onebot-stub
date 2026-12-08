@@ -1,0 +1,31 @@
+# M-663：上一轮刚结束（远不到 5 分钟）就请求「两分钟后提醒我」，定时任务也要建成。
+# dsh 的 time-context 10 分钟内只给一次时间读数，这样的第二轮模型不知道现在几点；她要先调用取时间工具
+# mcp__clock__now（适配器提供，只读），再按它返回的时间建提醒。
+# 假模型（e2e/fake_llm.py）：NEEDS-CLOCK-<秒> → 调 now → schedule_create（到点 = now 返回的时间 + 秒数）→ CLOCK-SCHEDULED。
+# 提醒到点后回到这个私聊（REMINDER-FIRED），由 e2e/check_phase2.py --mode clock 断言。
+name: dsh-onebot-e2e-clock
+bot: {self_id: 10000, nickname: 大肥鱼}
+message_format: array
+heartbeat_interval: 5s
+connection: {lifecycle: true, lifecycle_delay: 0s}
+
+world:
+  friends:
+    - {user_id: 20003, nickname: 小李}
+
+events:
+  - id: warmup
+    kind: private_message
+    user_id: 20003
+    text: CLOCK-WARMUP 在吗
+    should_reply: true
+    at: 1s
+
+  - id: clock-ask
+    kind: private_message
+    user_id: 20003
+    text: NEEDS-CLOCK-120 两分钟后提醒我收衣服
+    should_reply: true
+    after_reply: warmup
+    timeout: 60
+    delay: 2s
