@@ -15,11 +15,12 @@ from pathlib import Path
 
 import yaml
 
-# Tools that must not exist at all (shell, files, web, workflow / code execution, plugin manager, Office).
+# Tools that must not exist at all (shell, files, web, workflow / code execution, plugin manager, Office /
+# document tools, runtime inspection, recommendation cards).
 BANNED = re.compile(
     r"^(bash|pwsh|shell|exec|job|jobs_.*|read|write|edit|multi_?edit|apply_patch|glob|grep|ls|"
     r"(read|write|edit|list)_.*file.*|web_(search|fetch)|fetch|workflow.*|plugin_manager|cordis_.*|"
-    r"office_.*|.*office.*|present.*|ask_user_question|.*working_directory.*)$",
+    r"office_.*|.*office.*|document_.*|present.*|ask_user_question|.*working_directory.*|.*recommend.*|.*action_card.*)$",
     re.IGNORECASE,
 )
 

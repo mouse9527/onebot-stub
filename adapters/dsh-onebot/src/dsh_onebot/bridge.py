@@ -18,7 +18,13 @@ Policy:
   ``BRIDGE_SEND_RETRIES`` times; a send without answer (timeout) is never resent;
 - turns the bridge did not start — a scheduled reminder, a finished background subagent — are
   followed through the runtime's session events, and their reply is sent to the chat of their
-  Session (see activity.py).
+  Session (see activity.py);
+- an addressed turn (@, poke, private) whose model requests failed after dsh's own retries
+  (``finish=error``) or whose run raised is run once more after ``BRIDGE_FAIL_RETRY_DELAY`` seconds;
+  when that fails too (or the turn timed out) she answers ``BRIDGE_FALLBACK_TEXT``. Un-@ (judge) turns
+  are not retried: silence is a valid answer there;
+- ``BRIDGE_SHADOW=1``: nothing is sent; every decision is recorded instead (see shadow.py);
+- ``GET /metrics`` shows per-chat progress for "stuck while the probes are green" (see metrics.py).
 """
 
 from __future__ import annotations
@@ -35,6 +41,7 @@ from dataclasses import dataclass
 from .activity import TurnTracker, Unsolicited
 from .backend import Backend
 from .config import Settings
+from .metrics import Metrics
 from .message import (
     ContextLine,
     build_group_prompt,
@@ -47,6 +54,7 @@ from .message import (
     sender_name,
 )
 from .onebot import ActionError, Connection, OneBotServer
+from .shadow import ShadowLog
 
 log = logging.getLogger("dsh_onebot.bridge")
 
@@ -54,6 +62,33 @@ _SESSION_ID = re.compile(r"^qq-(group|private)-(\d+)$")
 
 #: Upper bound on remembered event keys (deduplication).
 DEDUP_MAX = 4096
+
+#: Turn kinds where somebody is waiting for her answer (retried once on failure, then the fallback).
+ADDRESSED = frozenset({"mention", "poke", "private"})
+
+#: Appended to the prompt of the delayed retry (it still starts with ``[QQ ``, see activity.py).
+RETRY_NOTE = "（上一条刚才没能回复出去，这是重试。）"
+
+
+def _versions() -> dict[str, str]:
+    from importlib import metadata
+
+    out = {}
+    for label, dist in (("version", "dsh-onebot"), ("sdk", "deepseek-harness-sdk"), ("runtime", "deepseek-harness-runtime-bin")):
+        try:
+            out[label] = metadata.version(dist)
+        except metadata.PackageNotFoundError:
+            out[label] = "unknown"
+    return out
+
+
+@dataclass
+class Attempt:
+    """What one run of a turn came to."""
+
+    status: str  # ok | error (finish=error) | failed (the run raised) | timeout
+    reply: str = ""
+    finish: str | None = None
 
 
 @dataclass(frozen=True)
@@ -91,13 +126,24 @@ class Bridge:
         self.backend = backend
         self.self_id: int | None = None
         self.nickname: str = ""
+        self.metrics = Metrics(stall_after=settings.stall_after)
+        self.shadow = ShadowLog(settings.shadow_log) if settings.shadow else None
         self.server = OneBotServer(
             path=settings.ws_path,
             token=settings.token,
             on_event=self.handle_event,
             on_connect=self.on_connect,
             ready=lambda: bool(backend.ready),
+            metrics=self.metrics.render,
         )
+        self.metrics.info = {**_versions(), "shadow": "1" if settings.shadow else "0",
+                             "group_unmentioned": settings.group_unmentioned}
+        self.metrics.gauges = {
+            "dsh_ready": lambda: 1 if backend.ready else 0,
+            "onebot_connected": lambda: 1 if self.server.connection is not None and not self.server.connection.closed else 0,
+        }
+        if settings.shadow:
+            log.warning("SHADOW MODE: nothing is sent to any chat; decisions go to %s", settings.shadow_log or "(memory only)")
         self._buffers: dict[int, deque[ContextLine]] = {}
         self._judge_timers: dict[int, asyncio.TimerHandle] = {}
         self._locks: dict[str, asyncio.Lock] = {}
@@ -153,9 +199,13 @@ class Bridge:
     def handle_event(self, event: dict, conn: Connection) -> None:
         if self._duplicate(event):
             self.duplicates += 1
+            self.metrics.inc("duplicates_total")
             log.info("duplicate %s event dropped (message_id=%s)", event.get("post_type"), event.get("message_id"))
             return
         post_type = event.get("post_type")
+        if post_type in ("message", "notice"):
+            kind = event.get("message_type") or event.get("notice_type") or "?"
+            self.metrics.inc("events_total", post_type=str(post_type), kind=str(kind))
         if post_type == "message":
             self._on_message(event, conn)
         elif post_type == "notice":
@@ -175,7 +225,8 @@ class Bridge:
         message_id = event.get("message_id")
         if event.get("message_type") == "private":
             chat = Chat("private", user_id)
-            self._dispatch(chat, build_private_prompt(who, text), conn, quote=None)
+            self.metrics.received(chat.session_id)
+            self._dispatch(chat, build_private_prompt(who, text), conn, quote=None, kind="private")
             return
         if event.get("message_type") != "group":
             return
@@ -192,13 +243,15 @@ class Bridge:
             buf = self._buffers.setdefault(group_id, deque(maxlen=max(self.settings.context_max, 1)))
             buf.append(ContextLine(str(message_id), who, text))
             if mode == "judge":
+                self.metrics.received(chat.session_id)
                 self._arm_judge(group_id, conn)
             else:
                 log.info("group %s: buffered un-@ message %s (no model call)", group_id, message_id)
             return
         context = self._take_context(group_id, conn)
         prompt = build_group_prompt(group_id, context, who, text)
-        self._dispatch(chat, prompt, conn, quote=message_id if self.settings.quote_in_group else None)
+        self.metrics.received(chat.session_id)
+        self._dispatch(chat, prompt, conn, quote=message_id if self.settings.quote_in_group else None, kind="mention")
 
     def _on_notice(self, event: dict, conn: Connection) -> None:
         notice_type = event.get("notice_type")
@@ -213,10 +266,12 @@ class Bridge:
                 if not self._group_allowed(gid):
                     return
                 prompt = build_group_prompt(gid, self._take_context(gid, conn), who, "", poke=True)
-                self._dispatch(Chat("group", gid), prompt, conn, quote=None)
+                self.metrics.received(Chat("group", gid).session_id)
+                self._dispatch(Chat("group", gid), prompt, conn, quote=None, kind="poke")
             else:
                 uid = int(event.get("user_id") or 0)
-                self._dispatch(Chat("private", uid), build_private_prompt(who, "", poke=True), conn, quote=None)
+                self.metrics.received(Chat("private", uid).session_id)
+                self._dispatch(Chat("private", uid), build_private_prompt(who, "", poke=True), conn, quote=None, kind="poke")
         elif notice_type == "group_recall":
             gid = int(event.get("group_id") or 0)
             buf = self._buffers.get(gid)
@@ -272,7 +327,7 @@ class Bridge:
             return
         quote = lines[-1].message_id if self.settings.quote_in_group else None
         log.info("group %s: handing %d un-@ message(s) to her to decide", group_id, len(lines))
-        self._dispatch(Chat("group", group_id), build_judge_prompt(group_id, lines), conn, quote=quote)
+        self._dispatch(Chat("group", group_id), build_judge_prompt(group_id, lines), conn, quote=quote, kind="judge")
 
     # ------------------------------------------------------------------ turns
 
@@ -281,26 +336,83 @@ class Bridge:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    def _dispatch(self, chat: Chat, prompt: str, conn: Connection | None, *, quote: object) -> None:
-        self._spawn(self._turn(chat, prompt, conn, quote))
+    def _dispatch(self, chat: Chat, prompt: str, conn: Connection | None, *, quote: object, kind: str) -> None:
+        covers = self.metrics.mark(chat.session_id)  # this turn answers every input received so far
+        self._spawn(self._turn(chat, prompt, conn, quote, kind, covers))
 
-    async def _turn(self, chat: Chat, prompt: str, conn: Connection | None, quote: object) -> None:
-        lock = self._locks.setdefault(chat.session_id, asyncio.Lock())
+    async def _attempt(self, chat: Chat, prompt: str) -> Attempt:
+        try:
+            outcome = await self.backend.run(chat.session_id, prompt)
+        except asyncio.TimeoutError:
+            log.error("%s: dsh run timed out after %.0fs and was aborted; no reply",
+                      chat.session_id, self.settings.run_timeout)
+            return Attempt("timeout")
+        except Exception:
+            log.exception("%s: dsh run failed", chat.session_id)
+            return Attempt("failed")
+        if outcome.finish_reason == "error":
+            # The model route failed after dsh's own request retries (llm-retry); whatever text the run
+            # carries is a diagnostic, never a reply.
+            log.warning("%s: turn ended with finish=error (model requests failed after dsh's retries)", chat.session_id)
+            return Attempt("error", "", outcome.finish_reason)
+        return Attempt("ok", outcome.final_response.strip(), outcome.finish_reason)
+
+    async def _turn(self, chat: Chat, prompt: str, conn: Connection | None, quote: object, kind: str, covers: int) -> None:
+        sid = chat.session_id
+        addressed = kind in ADDRESSED
+        lock = self._locks.setdefault(sid, asyncio.Lock())
+        attempt_no = 1
         async with lock:
-            try:
-                outcome = await self.backend.run(chat.session_id, prompt)
-            except asyncio.TimeoutError:
-                log.error("%s: dsh run timed out after %.0fs and was aborted; no reply",
-                          chat.session_id, self.settings.run_timeout)
-                return
-            except Exception:
-                log.exception("%s: dsh run failed", chat.session_id)
-                return
-        reply = outcome.final_response.strip()
-        if is_silent(reply):
-            log.info("%s: silent (finish=%s)", chat.session_id, outcome.finish_reason)
+            result = await self._attempt(chat, prompt)
+            self._count(sid, covers, kind, result)
+            if result.status in ("error", "failed") and addressed:
+                # Hold the Session while waiting, so the retry still answers before later messages.
+                log.warning("%s: %s turn failed (%s); trying once more in %.0fs",
+                            sid, kind, result.status, self.settings.fail_retry_delay)
+                await asyncio.sleep(self.settings.fail_retry_delay)
+                attempt_no = 2
+                result = await self._attempt(chat, f"{prompt}\n{RETRY_NOTE}")
+                self._count(sid, covers, kind, result)
+                self.metrics.inc("fail_retries_total", result="ok" if result.status == "ok" else "failed")
+        base = {"chat": sid, "kind": kind, "quote": None if quote is None else str(quote), "input": prompt,
+                "finish": result.finish, "attempt": attempt_no}
+        if result.status != "ok":
+            fallback = self.settings.fallback_text
+            if addressed and fallback:
+                log.warning("%s: %s turn failed (%s, attempt %d); answering with the fallback text",
+                            sid, kind, result.status, attempt_no)
+                self.metrics.inc("fallbacks_total")
+                await self._deliver(chat, fallback, conn, quote, decision="fallback", **base)
+            else:
+                log.warning("%s: silent (finish=%s, %s turn %s)", sid, result.finish, kind, result.status)
+                self._shadow(decision="error", draft="", **base)
             return
-        await self._send(chat, reply, conn, quote)
+        if is_silent(result.reply):
+            log.info("%s: silent (finish=%s)", sid, result.finish)
+            self._shadow(decision="silent", draft=result.reply, **base)
+            return
+        await self._deliver(chat, result.reply, conn, quote, decision="speak", **base)
+
+    def _count(self, sid: str, covers: int, kind: str, result: Attempt) -> None:
+        if result.status == "ok":
+            outcome = "silent" if is_silent(result.reply) else "replied"
+        else:
+            outcome = result.status
+        self.metrics.turn_finished(sid, covers, outcome, kind)
+
+    def _shadow(self, **record: object) -> None:
+        if self.shadow is None:
+            return
+        self.shadow.write(**record)
+        self.metrics.inc("shadow_records_total", decision=str(record.get("decision")))
+
+    async def _deliver(self, chat: Chat, text: str, conn: Connection | None, quote: object, **record: object) -> bool:
+        """Send ``text`` to the chat, or in shadow mode only record that she would have."""
+        if self.shadow is not None:
+            self._shadow(draft=text, **record)
+            log.info("%s: shadow — would have sent %d chars (%s)", chat.session_id, len(text), record.get("decision"))
+            return False
+        return await self._send(chat, text, conn, quote)
 
     # ------------------------------------------------------------------ turns the bridge did not start
 
@@ -321,15 +433,21 @@ class Bridge:
         if chat.kind == "group" and not self._group_allowed(chat.id):
             log.info("%s finished; group not allowed, not delivered", what)
             return
+        base = {"chat": done.session_id, "kind": "unsolicited", "quote": None, "input": done.preview,
+                "finish": None, "attempt": 1, "triggers": list(done.triggers)}
         if is_silent(done.reply):
             log.info("%s finished silent", what)
+            self.metrics.inc("unsolicited_total", result="silent")
+            self._shadow(decision="silent", draft=done.reply, **base)
             return
         if not self.settings.forward_unsolicited:
             log.info("%s finished; forwarding disabled (BRIDGE_FORWARD_UNSOLICITED=false)", what)
+            self.metrics.inc("unsolicited_total", result="disabled")
             return
         log.info("%s finished; delivering its reply to the chat", what)
+        self.metrics.inc("unsolicited_total", result="delivered")
         self.forwarded.append(done)
-        self._spawn(self._send(chat, done.reply, None, None))
+        self._spawn(self._deliver(chat, done.reply, None, None, decision="speak", **base))
 
     # ------------------------------------------------------------------ sending
 
@@ -360,15 +478,18 @@ class Bridge:
             if live is None:
                 log.error("%s: no live OneBot connection within %.0fs; reply dropped",
                           chat.session_id, self.settings.send_wait)
+                self.metrics.inc("sends_total", result="no_connection")
                 return False
             try:
                 await live.call(action, params, timeout=self.settings.action_timeout)
             except ActionError as exc:
                 if not exc.retryable:
                     log.error("%s: %s %s; not resent (it may have been published)", chat.session_id, action, exc)
+                    self.metrics.inc("sends_total", result="unknown")
                     return False
                 if attempt == attempts:
                     log.error("%s: %s failed after %d attempt(s): %s; reply dropped", chat.session_id, action, attempt, exc)
+                    self.metrics.inc("sends_total", result="failed")
                     return False
                 log.warning("%s: %s failed (%s); retry %d/%d in %.1fs", chat.session_id, action, exc,
                             attempt, attempts - 1, delay)
@@ -377,6 +498,8 @@ class Bridge:
                 delay *= 2
                 continue
             self.sent.append({"action": action, **params})
+            self.metrics.inc("sends_total", result="ok")
+            self.metrics.replied(chat.session_id)
             log.info("%s: replied (%d chars%s)", chat.session_id, len(text), f", attempt {attempt}" if attempt > 1 else "")
             return True
         return False

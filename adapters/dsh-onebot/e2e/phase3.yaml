@@ -1,0 +1,44 @@
+# 第三阶段端到端（M-656，dsh 0.2.3-alpha.3）：@ 失败补发 / 兜底、edit_my_persona MCP 握手。
+# 模型是 e2e/fake_llm.py：LLM-FLAKY 在桥的延迟重试之前一直 503；LLM-DOWN 一直 503；PERSONA-READ 调 get_my_persona。
+# 桥以 BRIDGE_FAIL_RETRY_DELAY=2 运行；dsh 自己先按 llm-retry 默认策略重试（约 15 秒）再以 finish=error 结束这一轮。
+name: dsh-onebot-e2e-phase3
+bot: {self_id: 10000, nickname: 大肥鱼}
+message_format: array
+heartbeat_interval: 5s
+connection: {lifecycle: true, lifecycle_delay: 0s}
+
+world:
+  groups:
+    - group_id: 30003
+      name: 测试群
+      members:
+        - {user_id: 20001, nickname: 阿明, role: owner}
+        - {user_id: 20002, nickname: 小红}
+  friends:
+    - {user_id: 20001, nickname: 阿明}
+
+events:
+  - id: persona
+    kind: private_message
+    user_id: 20001
+    text: PERSONA-READ 看看你现在的人设
+    should_reply: true
+    at: 2s
+
+  - id: flaky
+    kind: group_message
+    user_id: 20001
+    segments: [{at: self}, {text: " LLM-FLAKY 模型抖了一下还能回吗"}]
+    should_reply: true
+    after_reply: persona
+    timeout: 90
+    delay: 2s
+
+  - id: down
+    kind: group_message
+    user_id: 20002
+    segments: [{at: self}, {text: " LLM-DOWN 模型挂了怎么办"}]
+    should_reply: true
+    after_reply: flaky
+    timeout: 120
+    delay: 2s

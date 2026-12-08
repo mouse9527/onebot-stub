@@ -8,12 +8,17 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# Rows of the shipped `sdk` profile (dsh-base + sdk-app bundle layers, dsh-v0.2.2-rc.2) whose tools
-# must not exist for the PoC: shell, file read/write/search, background jobs, web, workflow/PTC,
-# the model-callable plugin manager, Office, file presentation, interactive questions (nobody can
-# answer them in QQ), skills and working-directory changes. `disabled: true` drops the row, so
-# the tool is never registered and a call returns UNKNOWN_TOOL. `tool-cordis` / `tool-document`
-# exist only in the web-app presets, not in the sdk profile, so they are not listed here.
+# Rows of the shipped `sdk` profile (dsh-base + sdk-app bundle layers, dsh-v0.2.3-alpha.3 = 841f76d)
+# whose tools must not exist for her: shell, file read/write/search, background jobs, web, workflow/PTC,
+# the model-callable plugin manager, Office / document tools, runtime inspection (`tool-cordis`), file
+# presentation, interactive questions (nobody can answer them in QQ) and skills. `disabled: true` drops
+# the row, so the tool is never registered and a call returns UNKNOWN_TOOL.
+#
+# Changes against rc.2 (rechecked for M-656): `tool-office` became `tool-document`; `tool-working-directory`
+# is gone from dsh-base; the sdk profile gained `tool-cordis` (+ its `cordis-host-runner` service) and the
+# recommendation layer (`action-cards`, `creation-recommendations`, `plugin-recommendations`), which appends
+# card blocks to final answers -- text that would otherwise reach the chat. Rows that do not exist are not
+# listed: a patch row has to target an existing row.
 DEFAULT_DISABLED_ROWS: tuple[str, ...] = (
     "tool-bash",
     "tool-pwsh",
@@ -23,13 +28,19 @@ DEFAULT_DISABLED_ROWS: tuple[str, ...] = (
     "tool-web",
     "tool-workflow",
     "tool-plugin-manager",
-    "tool-office",
+    "tool-document",
     "skill-office",
     "present",
     "tool-ask-user",
     "tool-skill",
-    "tool-working-directory",
+    "tool-cordis",
+    "action-cards",
+    "creation-recommendations",
+    "plugin-recommendations",
 )
+
+#: What she says when an addressed turn still fails after the delayed retry (BRIDGE_FALLBACK_TEXT).
+DEFAULT_FALLBACK_TEXT = "刚刚走神了，等下再回你"
 
 
 def _bool(value: str | None, default: bool) -> bool:
@@ -98,6 +109,18 @@ class Settings:
     # Forward the reply of turns the bridge did not start (scheduled reminders, subagent results) to
     # the chat their Session belongs to.
     forward_unsolicited: bool = True
+    # An addressed turn (@, poke, private) whose model requests failed after dsh's own retries
+    # (finish=error, or the run raised) is run once more after fail_retry_delay seconds; if that fails
+    # too she answers fallback_text instead (empty = say nothing).
+    fail_retry_delay: float = 30.0
+    fallback_text: str = DEFAULT_FALLBACK_TEXT
+    # Shadow mode: read only. Every turn runs as usual, but nothing is sent to the chat; what she would
+    # have done (speak / silent / error / fallback, and her draft) is appended to shadow_log as JSONL.
+    shadow: bool = False
+    shadow_log: str = ""
+    # Stuck detection (metrics only): a chat whose oldest unanswered input is older than this many
+    # seconds counts as stalled.
+    stall_after: float = 600.0
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -148,6 +171,14 @@ class Settings:
         if env.get("BRIDGE_DEDUP_TTL"):
             s.dedup_ttl = float(env["BRIDGE_DEDUP_TTL"])
         s.forward_unsolicited = _bool(env.get("BRIDGE_FORWARD_UNSOLICITED"), True)
+        if env.get("BRIDGE_FAIL_RETRY_DELAY"):
+            s.fail_retry_delay = max(0.0, float(env["BRIDGE_FAIL_RETRY_DELAY"]))
+        if "BRIDGE_FALLBACK_TEXT" in env:
+            s.fallback_text = env["BRIDGE_FALLBACK_TEXT"].strip()
+        s.shadow = _bool(env.get("BRIDGE_SHADOW"), False)
+        s.shadow_log = env.get("BRIDGE_SHADOW_LOG", "") or (str(Path(s.dsh_home) / "bridge" / "shadow.jsonl") if s.dsh_home else "")
+        if env.get("BRIDGE_STALL_AFTER"):
+            s.stall_after = float(env["BRIDGE_STALL_AFTER"])
         if env.get("BRIDGE_CONTEXT_MAX"):
             s.context_max = int(env["BRIDGE_CONTEXT_MAX"])
         groups = _list(env.get("BRIDGE_ALLOWED_GROUPS"))
