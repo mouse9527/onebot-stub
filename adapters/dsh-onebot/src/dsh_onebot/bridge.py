@@ -393,7 +393,7 @@ class Bridge:
                 log.warning("%s: %s turn failed (%s, attempt %d); answering with the fallback text",
                             sid, kind, result.status, attempt_no)
                 self.metrics.inc("fallbacks_total")
-                if await self._deliver(chat, fallback, conn, quote, decision="fallback", **base):
+                if await self._deliver(chat, fallback, conn, quote, {**base, "decision": "fallback"}):
                     self.metrics.handled(sid, covers, delivered=self.shadow is None)
             else:
                 log.warning("%s: silent (finish=%s, %s turn %s)", sid, result.finish, kind, result.status)
@@ -406,7 +406,7 @@ class Bridge:
             return
         # The inputs are answered only once the OneBot side confirmed the reply: a draft whose send keeps
         # failing leaves them pending, so the chat shows up as stalled.
-        if await self._deliver(chat, result.reply, conn, quote, decision="speak", **base):
+        if await self._deliver(chat, result.reply, conn, quote, {**base, "decision": "speak"}):
             self.metrics.handled(sid, covers, delivered=self.shadow is None)
 
     def _count(self, sid: str, kind: str, result: Attempt) -> None:
@@ -422,7 +422,7 @@ class Bridge:
         self.shadow.write(**record)
         self.metrics.inc("shadow_records_total", decision=str(record.get("decision")))
 
-    async def _deliver(self, chat: Chat, text: str, conn: Connection | None, quote: object, **record: object) -> bool:
+    async def _deliver(self, chat: Chat, text: str, conn: Connection | None, quote: object, record: dict) -> bool:
         """Send ``text`` to the chat, or in shadow mode only record that she would have.
 
         Returns whether the answer landed: the OneBot side confirmed the send, or the shadow record was written.
@@ -466,7 +466,7 @@ class Bridge:
         log.info("%s finished; delivering its reply to the chat", what)
         self.metrics.inc("unsolicited_total", result="delivered")
         self.forwarded.append(done)
-        self._spawn(self._deliver(chat, done.reply, None, None, decision="speak", **base))
+        self._spawn(self._deliver(chat, done.reply, None, None, {**base, "decision": "speak"}))
 
     # ------------------------------------------------------------------ sending
 

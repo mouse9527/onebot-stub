@@ -312,7 +312,7 @@ def test_m656_scenarios_parse():
     here = Path(__file__).resolve().parent
     root = here.parents[2]
     send_fails = load_scenario(root / "scenarios" / "send-fails.yaml")
-    assert len(send_fails.action_faults) == 3 and len(send_fails.events) == 3
+    assert len(send_fails.action_faults) == 3 and len(send_fails.events) == 4
     for name in ("phase3.yaml", "shadow-writes.yaml"):
         assert load_scenario(here.parent / "e2e" / name).events
 
