@@ -8,6 +8,7 @@ on:
       - "src/**"
       - "pyproject.toml"
       - "scenarios/group-basics.yaml"
+      - "scenarios/send-fails.yaml"
       - "tools/edit-my-persona/**"
   push:
     branches: [main]

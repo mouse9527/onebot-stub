@@ -59,6 +59,14 @@ dsh 自己先按 `llm-retry` 重试模型请求（`llm-pi-ai` 路由没配 `retr
 - `input` 是桥交给她的原文（含群友昵称、QQ 号和消息内容），**是聊天数据**：只留在运行时自己的卷上，拿出来打分或分享前先脱敏。文件不轮转（S0 预计 1–2 天）。
 - 已知差异：她的草稿照常进入 dsh 会话历史，所以影子期间她「以为」自己说过这些话；切回正常模式前要不要清会话由验证方案决定。
 
+**影子模式不留持久改动**（审查第 2 条）：影子期间她能用的工具只能是只读的，或者写到隔离的目标。
+
+- `DSH_PATCHES` **不加载**（部署方的 MCP 行就在这里：`edit_my_persona` 人设边车和记忆的 `memory_add` / `memory_update`），启动时记一条 WARNING `shadow mode: DSH_PATCHES not loaded (…)`。所以默认影子轮**没有任何 MCP 工具**：改不了人设，也读写不了记忆。
+- 需要给影子轮挂工具时用 `BRIDGE_SHADOW_PATCHES`（替代 `DSH_PATCHES`），里面**只能**放只读工具或隔离的写入目标（例如指向人设仓库副本的边车、独立的记忆实例）。这由部署方保证，适配器不检查 patch 内容。
+- 额外关掉 `tool-schedule`（`SHADOW_DISABLED_ROWS`）：影子期间设的提醒会在影子结束后真的触发。子 agent、todo、goal 只影响本会话，保留。
+- 人设仍按 `DSH_PERSONA_FILE` 只读地进 system prompt，所以影子轮的口吻和正常一致；少了记忆检索，草稿可能比正式模式少一些「记得的事」，打分时考虑这一点。
+- e2e（`e2e/shadow-writes.yaml`）验证：影子模式下即使配置了人设 MCP，交给模型的工具里也没有任何 `mcp__*` 和 `schedule_create`；让她改人设时她拿不到工具；前后比对人设仓库（文件和提交）不变。
+
 ## 监控：「卡死但探针绿」（M-656，`GET /metrics`）
 
 `/livez`、`/readyz` 只说明进程活着、dsh 运行时初始化过；一个每轮都挂住或每次模型请求都失败的运行时探针照样是绿的。`/metrics`（与 OneBot 同端口 6700，Prometheus 文本格式，不鉴权）按会话（`chat` = `qq-group-<群号>` / `qq-private-<QQ>`）给出：
@@ -66,18 +74,19 @@ dsh 自己先按 `llm-retry` 重试模型请求（`llm-pi-ai` 路由没配 `retr
 | 指标 | 类型 | 含义 |
 |---|---|---|
 | `dsh_onebot_chat_received_total` | counter | 会交给她处理的输入数（@、戳、私聊、judge 模式下的未 @ 消息；`context` / `ignore` 模式的未 @ 消息不算） |
-| `dsh_onebot_chat_pending` | gauge | 还没被一次**完成**的轮覆盖的输入数（失败 / 超时的轮不算覆盖；沉默算） |
-| `dsh_onebot_chat_oldest_pending_seconds` | gauge | 最早那条待处理输入等了多久（0 = 没有） |
+| `dsh_onebot_chat_pending` | gauge | 还没被**回答**的输入数。回答 = 她决定沉默，或她的回复已被 OneBot 确认发出（影子模式下 = 草稿已记录）。失败 / 超时的轮不算；**回复生成了但一直发不出去也不算**（审查第 1 条） |
+| `dsh_onebot_chat_oldest_pending_seconds` | gauge | 最早那条未回答的输入等了多久（0 = 没有） |
 | `dsh_onebot_chat_stalled` | gauge | 上一项超过 `BRIDGE_STALL_AFTER` 秒（默认 600）为 1 |
 | `dsh_onebot_chat_error_streak` | gauge | 连续以 `finish=error` 结束的轮数（任一完成的轮清零） |
-| `dsh_onebot_chat_last_{received,turn_end,replied}_timestamp_seconds` | gauge | 最后一次收到输入 / 最后一次完成一轮 / 最后一次真的发出消息的时间 |
+| `dsh_onebot_chat_awaiting_reply_seconds` | gauge | 距上次真的发出消息后的第一条输入过了多久；**一次都没发出去过时从第一条输入起算**（0 = 没有在等的） |
+| `dsh_onebot_chat_last_{received,turn_end,replied}_timestamp_seconds` | gauge | 最后一次收到输入 / 最后一次完成一轮 / 最后一次真的发出消息的时间；**会话第一次有输入起就输出，0 = 从未**，所以首条回复发出前面板也有数据 |
 | `dsh_onebot_turns_total{kind,outcome}` | counter | 每轮结果：`replied` / `silent` / `error` / `failed` / `timeout`（重试那一次另计一轮） |
 | `dsh_onebot_fail_retries_total{result}`、`dsh_onebot_fallbacks_total` | counter | 延迟重试的结果、兜底句次数 |
 | `dsh_onebot_sends_total{result}` | counter | 发送：`ok` / `failed`（明确被拒且重试用完）/ `unknown`（超时没回执）/ `no_connection` |
 | `dsh_onebot_events_total{post_type,kind}`、`dsh_onebot_duplicates_total`、`dsh_onebot_unsolicited_total{result}`、`dsh_onebot_shadow_records_total{decision}` | counter | 收到的事件、去重丢掉的、非桥发起的轮、影子记录 |
 | `dsh_onebot_dsh_ready`、`dsh_onebot_onebot_connected`、`dsh_onebot_info{version,sdk,runtime,shadow,group_unmentioned}` | gauge | 状态与版本 |
 
-面板：[`grafana/dsh-onebot.json`](grafana/dsh-onebot.json)（导入时选 Prometheus 数据源）。**只上面板，不配告警**（M-655 已定）。judge 模式下多数轮本来就是沉默，所以「收到了但很久没回复」只作参考，判断卡死看 `stalled` 和 `error_streak`。指标都在内存里，Pod 重启清零。`finish=error` 的日志级别是 WARNING。
+面板：[`grafana/dsh-onebot.json`](grafana/dsh-onebot.json)（导入时选 Prometheus 数据源）。实测「回复一直发不出去」用桩场景 [`scenarios/send-fails.yaml`](../../scenarios/send-fails.yaml)（所有 `send_*` 回 retcode 1200，约 12 分钟，跨过默认 600 s 阈值；用法见文件头）。**只上面板，不配告警**（M-655 已定）。judge 模式下多数轮本来就是沉默，所以「收到了但很久没回复」只作参考，判断卡死看 `stalled` 和 `error_streak`。指标都在内存里，Pod 重启清零。`finish=error` 的日志级别是 WARNING。
 
 ## 第二阶段：为什么不是 IM 子系统（dsh 0.2.2-rc.2 的限制）
 
@@ -133,6 +142,7 @@ dsh 的 IM 子系统（`@deepseek-ai/dsh-im` / `dsh-im-bundle`，带 `inject`、
 | `BRIDGE_FALLBACK_TEXT` | `刚刚走神了，等下再回你` | 再试仍失败（或超时）时回的话；空串 = 不回 |
 | `BRIDGE_SHADOW` | `false` | 影子模式：只读不发，决定写进影子日志 |
 | `BRIDGE_SHADOW_LOG` | `$DSH_HOME/bridge/shadow.jsonl` | 影子日志路径 |
+| `BRIDGE_SHADOW_PATCHES` | —（无） | 影子模式下**代替** `DSH_PATCHES` 加载的 patch，只能含只读工具或隔离的写入目标 |
 | `BRIDGE_STALL_AFTER` | `600` | `dsh_onebot_chat_stalled` 的阈值（秒） |
 | `DSH_TELEMETRY_DISABLED` | `1` | 关遥测（适配器也会补上） |
 | `TZ` | `Asia/Shanghai`（镜像） | dsh 每轮按进程时区记录时间 |
@@ -188,7 +198,7 @@ MCP（mem-gw 三工具、`edit_my_persona`）在第一阶段不由适配器生�
 
 ## 部署要点（给 M-351）
 
-- 从 rc.2 升到 alpha.3（M-656）：先备份 `$DSH_HOME`（会话日志格式是否向后兼容未验证），新镜像对着同一份 `/data` 起；回滚 = 回写旧 digest + 必要时还原备份。Prometheus 要抓 `/metrics` 的话，网络策略要放行抓取方到 6700。
+- **M-656 升级（rc.2 → alpha.3）的部署、抓取放行、面板、停写备份和回滚以运维执行卡为准**：`mouse9527/k8s` 仓库 [`deployment/ai-poc/runbook-m656.md`](https://github.com/mouse9527/k8s/blob/master/deployment/ai-poc/runbook-m656.md)（k8s#566）。本节只列镜像本身的约束。
 
 - 镜像：本目录 `Dockerfile`；main 分支由 CI 推到 `ghcr.io/mouse9527/onebot-stub/dsh-onebot`，按 Step Summary 里的 digest 固定。
 - 端口 `6700`（OneBot 反向 WS + 探针 + `/metrics`）；非 root（uid 10001）；兼容 `readOnlyRootFilesystem`：只写 `/data`（持久卷，本地卷，单进程独占）和 `/tmp`（emptyDir）。

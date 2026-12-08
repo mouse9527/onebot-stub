@@ -28,7 +28,7 @@
       "id": 1,
       "type": "stat",
       "title": "卡住的会话（stalled）",
-      "description": "最早一条未被任何完成的轮覆盖的输入超过 BRIDGE_STALL_AFTER 秒的会话数",
+      "description": "最早一条未被回答（沉默，或回复已被 OneBot 确认发出）的输入超过 BRIDGE_STALL_AFTER 秒的会话数；回复一直发不出去也算",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -247,7 +247,7 @@
     {
       "id": 5,
       "type": "timeseries",
-      "title": "最早待处理输入的等待时长（按会话）",
+      "title": "最早未回答输入的等待时长（按会话）",
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -289,8 +289,8 @@
     {
       "id": 6,
       "type": "timeseries",
-      "title": "收到消息后多久没回复（按会话）",
-      "description": "最后一次收到输入晚于最后一次发出回复时，距上次回复的时间（judge 模式下多数轮本就沉默，结合左图看）",
+      "title": "距上次真正发出消息已等待（按会话）",
+      "description": "从上次发出消息后的第一条输入起算；一次都没发出去过时从第一条输入起算（审查第 1 条）。judge 模式下多数轮本就沉默，仅作参考，判断卡死看 stalled / 最早待处理时长。",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -323,7 +323,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "(time() - dsh_onebot_chat_last_replied_timestamp_seconds) and on(chat) (dsh_onebot_chat_last_received_timestamp_seconds > dsh_onebot_chat_last_replied_timestamp_seconds)",
+          "expr": "dsh_onebot_chat_awaiting_reply_seconds",
           "legendFormat": "{{chat}}"
         }
       ]

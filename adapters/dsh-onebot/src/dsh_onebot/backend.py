@@ -128,7 +128,10 @@ class DshBackend:
         Path(s.dsh_home).mkdir(parents=True, exist_ok=True)
         Path(s.workspace).mkdir(parents=True, exist_ok=True)
         self._patch_path = s.write_patch()
-        patches = (str(self._patch_path), *s.extra_patches)
+        patches = (str(self._patch_path), *s.active_patches())
+        if s.shadow and s.extra_patches:
+            log.warning("shadow mode: DSH_PATCHES not loaded (%s); her tools stay read-only, extra patches: %s",
+                        ",".join(s.extra_patches), ",".join(s.shadow_patches) or "none")
         config = DeepSeekHarnessConfig(
             provider=s.provider,
             model=s.model,

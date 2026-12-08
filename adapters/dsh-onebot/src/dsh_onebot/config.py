@@ -39,6 +39,11 @@ DEFAULT_DISABLED_ROWS: tuple[str, ...] = (
     "plugin-recommendations",
 )
 
+#: Rows also disabled in shadow mode: tools whose effect outlives the turn. A reminder she creates while
+#: shadowing would fire after the shadow phase (``tool-schedule``). Persona and memory MCP tools are kept out
+#: by not loading DSH_PATCHES at all (see ``Settings.active_patches``).
+SHADOW_DISABLED_ROWS: tuple[str, ...] = ("tool-schedule",)
+
 #: What she says when an addressed turn still fails after the delayed retry (BRIDGE_FALLBACK_TEXT).
 DEFAULT_FALLBACK_TEXT = "刚刚走神了，等下再回你"
 
@@ -116,8 +121,12 @@ class Settings:
     fallback_text: str = DEFAULT_FALLBACK_TEXT
     # Shadow mode: read only. Every turn runs as usual, but nothing is sent to the chat; what she would
     # have done (speak / silent / error / fallback, and her draft) is appended to shadow_log as JSONL.
+    # Nothing she does may outlive the shadow phase either: DSH_PATCHES (the deployment's MCP rows, i.e.
+    # edit_my_persona and memory writes) is not loaded, only shadow_patches, which must contain read-only
+    # tools or isolated targets; SHADOW_DISABLED_ROWS are disabled on top of disabled_rows.
     shadow: bool = False
     shadow_log: str = ""
+    shadow_patches: list[str] = field(default_factory=list)
     # Stuck detection (metrics only): a chat whose oldest unanswered input is older than this many
     # seconds counts as stalled.
     stall_after: float = 600.0
@@ -176,6 +185,7 @@ class Settings:
         if "BRIDGE_FALLBACK_TEXT" in env:
             s.fallback_text = env["BRIDGE_FALLBACK_TEXT"].strip()
         s.shadow = _bool(env.get("BRIDGE_SHADOW"), False)
+        s.shadow_patches = _list(env.get("BRIDGE_SHADOW_PATCHES"))
         s.shadow_log = env.get("BRIDGE_SHADOW_LOG", "") or (str(Path(s.dsh_home) / "bridge" / "shadow.jsonl") if s.dsh_home else "")
         if env.get("BRIDGE_STALL_AFTER"):
             s.stall_after = float(env["BRIDGE_STALL_AFTER"])
@@ -201,6 +211,16 @@ class Settings:
 
     # ------------------------------------------------------------------ dsh profile patch
 
+    def active_patches(self) -> list[str]:
+        """Extra patch files for this run: BRIDGE_SHADOW_PATCHES in shadow mode, DSH_PATCHES otherwise."""
+        return list(self.shadow_patches if self.shadow else self.extra_patches)
+
+    def active_disabled_rows(self) -> list[str]:
+        rows = list(self.disabled_rows)
+        if self.shadow:
+            rows += [r for r in SHADOW_DISABLED_ROWS if r not in rows]
+        return rows
+
     def patch_rows(self) -> list[dict]:
         """Cordis patch rows for this deployment (applied after the profile and $DSH_HOME layers).
 
@@ -222,7 +242,7 @@ class Settings:
             rows.append({"id": "llm-pi-ai", "config": {"providers": {self.provider: route}}})
         if self.model:
             rows.append({"id": "agent-default-model", "config": {"provider": self.provider, "model": self.model}})
-        for row in self.disabled_rows:
+        for row in self.active_disabled_rows():
             rows.append({"id": row, "disabled": True})
         if self.persona_file:
             persona = Path(self.persona_file).read_text(encoding="utf-8")

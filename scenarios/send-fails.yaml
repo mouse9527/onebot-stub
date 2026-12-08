@@ -1,0 +1,57 @@
+# 「卡死但探针绿」实测（M-656）：模型照常出回复，但 OneBot 侧把每一次发送都拒掉（retcode 1200，
+# NapCat 遇到过的「识别URL失败」）。被测运行时的 Pod 应一直 Ready，而 dsh-onebot 的 /metrics 应在第一条
+# @ 之后 BRIDGE_STALL_AFTER 秒（默认 600）把 dsh_onebot_chat_stalled{chat="qq-group-30003"} 置 1，
+# chat_pending ≥ 1、chat_awaiting_reply_seconds 持续增长、chat_last_replied_timestamp_seconds 为 0（从没发出去过）
+# 或停在开始之前、sends_total{result="failed"} 每条 @ 加 1。
+#
+# 用法（对着 dsh-onebot 的反向 WS；时间轴不要缩放，--time-scale 保持 1）：
+#   onebot-stub run --scenario scenarios/send-fails.yaml --targets <targets.yaml> --out <dir> --wait-ready 2m --linger 60s
+# 全程约 12 分钟：0 s、5 分钟、11 分钟各 @ 一次，跨过 600 s 阈值后还有一条新消息，证明运行时没卡、只是发不出去。
+# 恢复：本场景结束后跑任一条正常场景（例如 scenarios/group-basics.yaml）或在群里 @ 一次，回复发出去后
+# chat_stalled 回 0、chat_pending 回 0。
+# 报告里这三条都会记成「应开口却沉默」（回复都被拒了），这是预期结果。
+name: send-fails
+bot: {self_id: 10000, nickname: 大肥鱼}
+message_format: array
+heartbeat_interval: 5s
+connection: {lifecycle: true, lifecycle_delay: 0s}
+
+world:
+  groups:
+    - group_id: 30003
+      name: 测试群
+      members:
+        - {user_id: 20001, nickname: 阿明, role: owner}
+        - {user_id: 20002, nickname: 小红}
+  friends:
+    - {user_id: 20001, nickname: 阿明}
+
+faults:
+  - match: {action: send_group_msg}
+    do: {retcode: 1200, message: 识别URL失败}
+  - match: {action: send_private_msg}
+    do: {retcode: 1200, message: 识别URL失败}
+  - match: {action: send_msg}
+    do: {retcode: 1200, message: 识别URL失败}
+
+events:
+  - id: first
+    kind: group_message
+    user_id: 20001
+    segments: [{at: self}, {text: " 在吗？这条的回复会一直发不出去"}]
+    should_reply: true
+    at: 2s
+
+  - id: middle
+    kind: group_message
+    user_id: 20002
+    segments: [{at: self}, {text: " 五分钟了，还在吗"}]
+    should_reply: true
+    at: 300s
+
+  - id: after-threshold
+    kind: group_message
+    user_id: 20001
+    segments: [{at: self}, {text: " 过了十分钟，再叫你一次"}]
+    should_reply: true
+    at: 660s

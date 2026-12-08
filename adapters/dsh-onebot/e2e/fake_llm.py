@@ -13,6 +13,8 @@ The current turn's input is every user message after the last assistant message.
 - ``LLM-FLAKY`` in the turn → HTTP 503 until the bridge's delayed retry (its prompt carries ``这是重试``),
   which then succeeds;
 - ``PERSONA-READ`` → a call of the ``get_my_persona`` MCP tool; after its result → ``PERSONA-RESULT <result>``;
+- ``PERSONA-EDIT`` → a call of ``edit_my_persona`` when that tool is offered (``PERSONA-EDITED <result>``
+  after it), otherwise ``NO-EDIT-TOOL`` (shadow mode must not offer it);
 - anything else → ``好的，收到：<last line of the bridge prompt>``.
 
 Every request is appended to a JSONL log (model, roles, tool names, which output-cap field was
@@ -68,6 +70,8 @@ def reply_for(messages: list[dict], tools: list[str] | None = None) -> str | dic
     """Text to answer with, or a dict describing one tool call."""
     tools = tools or []
     if messages and messages[-1].get("role") == "tool":
+        if any("PERSONA-EDIT" in t for t in turn_inputs(messages)):
+            return "PERSONA-EDITED " + " ".join(_text(messages[-1].get("content")).split())[:400]
         if any("PERSONA-READ" in t for t in turn_inputs(messages)):
             return "PERSONA-RESULT " + " ".join(_text(messages[-1].get("content")).split())[:400]
         users = [_text(m.get("content")) for m in messages if m.get("role") == "user"]
@@ -78,6 +82,12 @@ def reply_for(messages: list[dict], tools: list[str] | None = None) -> str | dic
     if "[SCHEDULE REMINDER" in joined:
         found = _REMINDER_PROMPT.search(joined)
         return f"REMINDER-FIRED {found.group(1) if found else ''}".strip()
+    if "PERSONA-EDIT" in joined:
+        edit_tool = next((t for t in tools if t and t.endswith("edit_my_persona")), None)
+        if not edit_tool:
+            return "NO-EDIT-TOOL"
+        return {"name": edit_tool, "arguments": {"new_persona": "影子模式里改的人设（不应发生）", "reason": "e2e shadow",
+                                                 "base_version": "empty"}}
     persona_tool = next((t for t in tools if t and t.endswith("get_my_persona")), None)
     if "PERSONA-READ" in joined and persona_tool:
         return {"name": persona_tool, "arguments": {}}

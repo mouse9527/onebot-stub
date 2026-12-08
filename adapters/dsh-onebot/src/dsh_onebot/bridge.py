@@ -364,7 +364,7 @@ class Bridge:
         attempt_no = 1
         async with lock:
             result = await self._attempt(chat, prompt)
-            self._count(sid, covers, kind, result)
+            self._count(sid, kind, result)
             if result.status in ("error", "failed") and addressed:
                 # Hold the Session while waiting, so the retry still answers before later messages.
                 log.warning("%s: %s turn failed (%s); trying once more in %.0fs",
@@ -372,7 +372,7 @@ class Bridge:
                 await asyncio.sleep(self.settings.fail_retry_delay)
                 attempt_no = 2
                 result = await self._attempt(chat, f"{prompt}\n{RETRY_NOTE}")
-                self._count(sid, covers, kind, result)
+                self._count(sid, kind, result)
                 self.metrics.inc("fail_retries_total", result="ok" if result.status == "ok" else "failed")
         base = {"chat": sid, "kind": kind, "quote": None if quote is None else str(quote), "input": prompt,
                 "finish": result.finish, "attempt": attempt_no}
@@ -382,7 +382,8 @@ class Bridge:
                 log.warning("%s: %s turn failed (%s, attempt %d); answering with the fallback text",
                             sid, kind, result.status, attempt_no)
                 self.metrics.inc("fallbacks_total")
-                await self._deliver(chat, fallback, conn, quote, decision="fallback", **base)
+                if await self._deliver(chat, fallback, conn, quote, decision="fallback", **base):
+                    self.metrics.handled(sid, covers)
             else:
                 log.warning("%s: silent (finish=%s, %s turn %s)", sid, result.finish, kind, result.status)
                 self._shadow(decision="error", draft="", **base)
@@ -390,15 +391,19 @@ class Bridge:
         if is_silent(result.reply):
             log.info("%s: silent (finish=%s)", sid, result.finish)
             self._shadow(decision="silent", draft=result.reply, **base)
+            self.metrics.handled(sid, covers)  # a deliberate silence is an answer
             return
-        await self._deliver(chat, result.reply, conn, quote, decision="speak", **base)
+        # The inputs are answered only once the OneBot side confirmed the reply: a draft whose send keeps
+        # failing leaves them pending, so the chat shows up as stalled.
+        if await self._deliver(chat, result.reply, conn, quote, decision="speak", **base):
+            self.metrics.handled(sid, covers)
 
-    def _count(self, sid: str, covers: int, kind: str, result: Attempt) -> None:
+    def _count(self, sid: str, kind: str, result: Attempt) -> None:
         if result.status == "ok":
             outcome = "silent" if is_silent(result.reply) else "replied"
         else:
             outcome = result.status
-        self.metrics.turn_finished(sid, covers, outcome, kind)
+        self.metrics.turn_finished(sid, outcome, kind)
 
     def _shadow(self, **record: object) -> None:
         if self.shadow is None:
@@ -407,11 +412,14 @@ class Bridge:
         self.metrics.inc("shadow_records_total", decision=str(record.get("decision")))
 
     async def _deliver(self, chat: Chat, text: str, conn: Connection | None, quote: object, **record: object) -> bool:
-        """Send ``text`` to the chat, or in shadow mode only record that she would have."""
+        """Send ``text`` to the chat, or in shadow mode only record that she would have.
+
+        Returns whether the answer landed: the OneBot side confirmed the send, or the shadow record was written.
+        """
         if self.shadow is not None:
             self._shadow(draft=text, **record)
             log.info("%s: shadow — would have sent %d chars (%s)", chat.session_id, len(text), record.get("decision"))
-            return False
+            return True
         return await self._send(chat, text, conn, quote)
 
     # ------------------------------------------------------------------ turns the bridge did not start

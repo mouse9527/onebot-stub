@@ -4,10 +4,15 @@ The probes only say that the process is alive and the dsh runtime finished initi
 that keeps every turn hanging, or a model route that fails every request, stays green. These metrics
 show it on a dashboard instead (no alerting is wired here):
 
-- per chat, the oldest input that is still waiting for a finished turn (``*_oldest_pending_*``) and a
-  ``*_chat_stalled`` flag once it is older than ``BRIDGE_STALL_AFTER`` seconds;
-- per chat, when it last received input, last finished a turn and last delivered a reply, so a panel can
-  also show "received but no reply for N minutes" (in judge mode most turns are deliberately silent);
+- per chat, the oldest input that is still unanswered (``*_oldest_pending_*``) and a ``*_chat_stalled``
+  flag once it is older than ``BRIDGE_STALL_AFTER`` seconds. An input is answered only when her decision
+  has really landed: a deliberate silence, a reply the OneBot side confirmed (or, in shadow mode, the
+  recorded draft). A drafted reply whose send keeps failing leaves it pending, so a chat whose very first
+  reply never gets out stalls just like one whose runtime hangs;
+- per chat, how long it has waited for a delivered message since the first input after the last one
+  (``*_awaiting_reply_seconds``, counted from the first input even before any reply ever succeeded), and
+  when it last received input, last finished a turn and last delivered a message (0 = never). In judge
+  mode most turns are deliberately silent, so this one is for reference;
 - per chat, how many turns in a row ended with ``finish=error`` (reset by any turn that did not);
 - counters of turns by outcome, sends, delayed retries and fallbacks.
 
@@ -46,8 +51,9 @@ class ChatHealth:
     """What one chat (= one dsh Session) received and what came of it."""
 
     received: int = 0  # inputs that will be (or were) handed to her in a turn
-    handled: int = 0  # inputs covered by a finished turn
+    handled: int = 0  # inputs covered by an answer that landed
     arrivals: dict[int, float] = field(default_factory=dict)  # input number -> wall time, unhandled only
+    awaiting_since: float | None = None  # first input after the last delivered message
     last_received: float = 0.0
     last_turn_end: float = 0.0
     last_replied: float = 0.0
@@ -78,34 +84,41 @@ class Metrics:
         health.received += 1
         health.arrivals[health.received] = now
         health.last_received = now
+        if health.awaiting_since is None:
+            health.awaiting_since = now
         return health.received
 
     def mark(self, chat: str) -> int:
         """Number of the latest input of ``chat`` (a turn dispatched now covers everything up to it)."""
         return self.chats[chat].received
 
-    def turn_finished(self, chat: str, covers: int, outcome: str, kind: str) -> None:
-        """A turn covering inputs up to ``covers`` ended with ``outcome``.
+    def turn_finished(self, chat: str, outcome: str, kind: str) -> None:
+        """One run of a turn ended with ``outcome`` (counts and the finish=error streak only).
 
-        Every outcome except ``error`` / ``failed`` / ``timeout`` counts as handled (silence is a valid
-        answer); a turn that failed leaves its inputs pending, so a chat that keeps failing stalls.
+        Whether its inputs are answered is decided later, by :meth:`handled`, once the answer landed.
         """
         health = self.chats[chat]
-        now = self.clock()
         self.inc("turns_total", outcome=outcome, kind=kind)
         if outcome in ("error", "timeout", "failed"):
             if outcome == "error":
                 health.error_streak += 1
             return
         health.error_streak = 0
-        health.last_turn_end = now
+        health.last_turn_end = self.clock()
+
+    def handled(self, chat: str, covers: int) -> None:
+        """Inputs up to number ``covers`` are answered (silence, a confirmed send, or a shadow record)."""
+        health = self.chats[chat]
         if covers > health.handled:
             health.handled = covers
             for n in [n for n in health.arrivals if n <= covers]:
                 del health.arrivals[n]
 
     def replied(self, chat: str) -> None:
-        self.chats[chat].last_replied = self.clock()
+        """A message reached the chat (the OneBot side confirmed the send)."""
+        health = self.chats[chat]
+        health.last_replied = self.clock()
+        health.awaiting_since = None
 
     # ------------------------------------------------------------------ rendering
 
@@ -156,18 +169,21 @@ class Metrics:
 
         family("chat_received_total", "counter", "Inputs a turn covers (addressed messages, pokes, judged batches).",
                per_chat(lambda h: h.received))
-        family("chat_pending", "gauge", "Inputs not yet covered by a finished turn.",
+        family("chat_pending", "gauge", "Inputs whose answer has not landed yet.",
                per_chat(lambda h: h.received - h.handled))
-        family("chat_oldest_pending_seconds", "gauge", "Age of the oldest input still waiting for a finished turn (0 = none).",
+        family("chat_oldest_pending_seconds", "gauge", "Age of the oldest unanswered input (0 = none).",
                per_chat(lambda h: round(now - h.oldest_pending(), 3) if h.oldest_pending() is not None else 0))
         family("chat_stalled", "gauge", "1 when the oldest pending input is older than BRIDGE_STALL_AFTER seconds.",
                per_chat(lambda h: 1 if h.oldest_pending() is not None and now - h.oldest_pending() > self.stall_after else 0))
         family("chat_error_streak", "gauge", "Turns in a row that ended with finish=error.",
                per_chat(lambda h: h.error_streak))
-        family("chat_last_received_timestamp_seconds", "gauge", "Unix time of the last input.",
-               per_chat(lambda h: round(h.last_received, 3) if h.last_received else None))
-        family("chat_last_turn_end_timestamp_seconds", "gauge", "Unix time of the last turn that did not fail.",
-               per_chat(lambda h: round(h.last_turn_end, 3) if h.last_turn_end else None))
-        family("chat_last_replied_timestamp_seconds", "gauge", "Unix time of the last message delivered to the chat.",
-               per_chat(lambda h: round(h.last_replied, 3) if h.last_replied else None))
+        family("chat_awaiting_reply_seconds", "gauge",
+               "Seconds since the first input after the last delivered message (0 = nothing waiting).",
+               per_chat(lambda h: round(now - h.awaiting_since, 3) if h.awaiting_since is not None else 0))
+        family("chat_last_received_timestamp_seconds", "gauge", "Unix time of the last input (0 = never).",
+               per_chat(lambda h: round(h.last_received, 3)))
+        family("chat_last_turn_end_timestamp_seconds", "gauge", "Unix time of the last turn that did not fail (0 = never).",
+               per_chat(lambda h: round(h.last_turn_end, 3)))
+        family("chat_last_replied_timestamp_seconds", "gauge", "Unix time of the last message delivered to the chat (0 = never).",
+               per_chat(lambda h: round(h.last_replied, 3)))
         return "\n".join(out) + "\n"

@@ -8,7 +8,7 @@ import aiohttp
 from conftest import SELF_ID, group_msg, private_msg
 
 from dsh_onebot.bridge import RETRY_NOTE
-from dsh_onebot.config import DEFAULT_DISABLED_ROWS, DEFAULT_FALLBACK_TEXT, Settings
+from dsh_onebot.config import DEFAULT_DISABLED_ROWS, DEFAULT_FALLBACK_TEXT, SHADOW_DISABLED_ROWS, Settings
 from dsh_onebot.metrics import Metrics
 
 AT_ME = {"type": "at", "data": {"qq": str(SELF_ID)}}
@@ -103,8 +103,8 @@ async def test_mention_that_fails_twice_gets_the_fallback(bridge_env, onebot, ca
     page = await metrics_page(server)
     assert sample(page, "fallbacks_total") == 1
     assert sample(page, "fail_retries_total", result="failed") == 1
-    assert sample(page, "chat_error_streak", chat="qq-group-30003") == 2
-    assert sample(page, "chat_pending", chat="qq-group-30003") == 1  # nobody really answered it
+    assert sample(page, "chat_error_streak", chat="qq-group-30003") == 2  # the failures stay visible
+    assert sample(page, "chat_pending", chat="qq-group-30003") == 0  # the fallback reached the chat
 
 
 async def test_private_message_whose_run_raises_gets_the_fallback(bridge_env, onebot):
@@ -203,23 +203,78 @@ async def test_shadow_mode_records_reminder_replies_instead_of_sending(bridge_en
 def test_metrics_stall_after_threshold():
     now = [1000.0]
     m = Metrics(stall_after=60, clock=lambda: now[0])
+    # before anything was received there is no chat; the first input creates every per-chat series
+    assert "chat=" not in m.render()
     m.received("qq-group-1")
     covers = m.mark("qq-group-1")
+    page = m.render()
+    for name in ("chat_last_replied_timestamp_seconds", "chat_last_turn_end_timestamp_seconds"):
+        assert f'dsh_onebot_{name}{{chat="qq-group-1"}} 0' in page  # present before the first reply
     now[0] += 30
     assert 'dsh_onebot_chat_stalled{chat="qq-group-1"} 0' in m.render()
     now[0] += 31
     page = m.render()
     assert 'dsh_onebot_chat_stalled{chat="qq-group-1"} 1' in page
     assert 'dsh_onebot_chat_oldest_pending_seconds{chat="qq-group-1"} 61' in page
-    # a failing turn keeps it stalled; a silent one is an answer
-    m.turn_finished("qq-group-1", covers, "timeout", "mention")
+    assert 'dsh_onebot_chat_awaiting_reply_seconds{chat="qq-group-1"} 61' in page
+    # a turn that ran fine but whose answer has not landed (send failing) answers nothing
+    m.turn_finished("qq-group-1", "replied", "mention")
     assert 'dsh_onebot_chat_stalled{chat="qq-group-1"} 1' in m.render()
     m.received("qq-group-1")  # arrives while the turn runs: not covered by it
-    m.turn_finished("qq-group-1", covers, "silent", "judge")
+    m.handled("qq-group-1", covers)  # e.g. her silence, or the send finally confirmed
     page = m.render()
     assert 'dsh_onebot_chat_pending{chat="qq-group-1"} 1' in page
     assert 'dsh_onebot_chat_stalled{chat="qq-group-1"} 0' in page
     assert 'dsh_onebot_chat_last_turn_end_timestamp_seconds{chat="qq-group-1"} 1061' in page
+    assert 'dsh_onebot_chat_awaiting_reply_seconds{chat="qq-group-1"} 61' in page  # still no message out
+    m.replied("qq-group-1")
+    assert 'dsh_onebot_chat_awaiting_reply_seconds{chat="qq-group-1"} 0' in m.render()
+
+
+async def test_first_reply_that_never_gets_out_shows_as_stalled(bridge_env, onebot):
+    """Probes green, model fine, but every send is rejected: the chat must show up on the dashboard."""
+    bridge, backend, server, client = await connected(bridge_env, onebot, stall_after=0.3)
+    client.fail_sends = 1000
+    await client.event(group_msg(71, 20001, [AT_ME, text(" 在吗")]))
+    await asyncio.sleep(0.6)
+    await bridge.drain_tasks()
+    assert len(backend.calls) == 1 and client.sends() == []
+    async with aiohttp.ClientSession() as session:
+        assert (await session.get(server.make_url("/readyz"))).status == 200
+    page = await metrics_page(server)
+    chat = "qq-group-30003"
+    assert sample(page, "turns_total", kind="mention", outcome="replied") == 1  # she did answer
+    assert sample(page, "sends_total", result="failed") == 1
+    assert sample(page, "chat_pending", chat=chat) == 1
+    assert sample(page, "chat_stalled", chat=chat) == 1
+    assert sample(page, "chat_oldest_pending_seconds", chat=chat) > 0.3
+    assert sample(page, "chat_awaiting_reply_seconds", chat=chat) > 0.3
+    assert sample(page, "chat_last_replied_timestamp_seconds", chat=chat) == 0
+    # sending works again: the next answer lands and covers the old input too
+    client.fail_sends = 0
+    await client.event(group_msg(72, 20001, [AT_ME, text(" 现在呢")]))
+    await client.wait_sends(1)
+    await bridge.drain_tasks()
+    page = await metrics_page(server)
+    assert sample(page, "chat_stalled", chat=chat) == 0 and sample(page, "chat_pending", chat=chat) == 0
+    assert sample(page, "chat_awaiting_reply_seconds", chat=chat) == 0
+
+
+# ---------------------------------------------------------------------------- shadow mode stays read only
+
+def test_shadow_mode_does_not_load_the_deployment_patches(tmp_path):
+    base = {"ONEBOT_TOKEN": "t", "DSH_HOME": str(tmp_path), "DSH_MODEL": "m", "DSH_PATCHES": "/config/mcp.patch.yml"}
+    normal = Settings.from_env(base)
+    assert normal.active_patches() == ["/config/mcp.patch.yml"]
+    assert {"id": "tool-schedule", "disabled": True} not in normal.patch_rows()
+    shadow = Settings.from_env({**base, "BRIDGE_SHADOW": "1"})
+    assert shadow.active_patches() == []  # no persona / memory MCP rows at all
+    rows = shadow.patch_rows()
+    for row in SHADOW_DISABLED_ROWS:
+        assert {"id": row, "disabled": True} in rows
+    assert len([r for r in rows if r.get("disabled")]) == len(DEFAULT_DISABLED_ROWS) + len(SHADOW_DISABLED_ROWS)
+    shadow = Settings.from_env({**base, "BRIDGE_SHADOW": "1", "BRIDGE_SHADOW_PATCHES": "/config/readonly.patch.yml"})
+    assert shadow.active_patches() == ["/config/readonly.patch.yml"]
 
 
 async def test_metrics_page_basics(bridge_env, onebot):
@@ -234,3 +289,17 @@ async def test_metrics_page_basics(bridge_env, onebot):
     assert sample(page, "sends_total", result="ok") == 1
     assert sample(page, "chat_received_total", chat="qq-group-30003") == 1
     assert 'dsh_onebot_info{' in page and 'sdk="' in page
+
+
+def test_m656_scenarios_parse():
+    """The stub accepts the scenarios the e2e job and the ai-poc runbook use."""
+    from pathlib import Path
+
+    from onebot_stub.scenario import load_scenario
+
+    here = Path(__file__).resolve().parent
+    root = here.parents[2]
+    send_fails = load_scenario(root / "scenarios" / "send-fails.yaml")
+    assert len(send_fails.action_faults) == 3 and len(send_fails.events) == 3
+    for name in ("phase3.yaml", "shadow-writes.yaml"):
+        assert load_scenario(here.parent / "e2e" / name).events

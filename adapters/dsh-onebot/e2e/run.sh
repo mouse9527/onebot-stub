@@ -16,7 +16,7 @@ ROOT=$(cd "$HERE/../../.." && pwd)
 WORK=${WORK:-$(mktemp -d)}
 DATA="$WORK/data"
 export DSH_ONEBOT_TOKEN=e2e-token
-mkdir -p "$DATA" "$WORK/out1" "$WORK/out2" "$WORK/out3" "$WORK/out4" "$WORK/out5" "$WORK/out6" "$WORK/out7" "$WORK/out8"
+mkdir -p "$DATA" "$WORK/out1" "$WORK/out2" "$WORK/out3" "$WORK/out4" "$WORK/out5" "$WORK/out6" "$WORK/out7" "$WORK/out8" "$WORK/out9"
 chmod 0777 "$DATA"   # the container runs as uid 10001
 
 python "$HERE/fake_llm.py" --port 4000 --log "$WORK/llm.jsonl" >"$WORK/fake-llm.log" 2>&1 &
@@ -167,17 +167,32 @@ check3 --mode reliability --scenario "$HERE/phase3.yaml" --report "$WORK/out7/re
 cp "$WORK/llm.jsonl" "$WORK/llm-phase3.jsonl"
 grep "finish=error\|trying once more\|fallback" "$WORK/bridge-6.log" || true
 
-echo "=== M-656: shadow mode (BRIDGE_SHADOW=1) on group-basics: nothing sent, decisions recorded ==="
+echo "=== M-656: shadow mode (BRIDGE_SHADOW=1): nothing sent, decisions recorded, nothing persisted ==="
 docker rm -f dsh-onebot >/dev/null
 : >"$WORK/llm.jsonl"
-start_bridge "${PHASE2[@]}" -e BRIDGE_SHADOW=1
+# Persona repository (the edit_my_persona sidecar's git repo) before the shadow runs: files + commits.
+persona_state() { (cd "$WORK/persona" && { git log --format=%H 2>/dev/null || true; \
+  find . -path ./.git -prune -o -type f -print0 | sort -z | xargs -0 -r sha256sum; }) | sha256sum | cut -d' ' -f1; }
+PERSONA_BEFORE=$(persona_state)
+# Same deployment-style MCP patch as the reliability run: shadow mode must not load it.
+start_bridge "${PHASE2[@]}" -e BRIDGE_SHADOW=1 -e PERSONA_MCP_TOKEN=e2e-persona \
+  -e DSH_PATCHES=/config/mcp.patch.yml -v "$WORK/mcp.patch.yml:/config/mcp.patch.yml:ro"
 # Every addressed event is "missed" by design here; check_phase3 reads the report instead of the exit code.
 run_stub "$WORK/out8" "$ROOT/scenarios/group-basics.yaml" --time-scale 0.5 || true
+run_stub "$WORK/out9" "$HERE/shadow-writes.yaml" --linger 40s || true
 curl -fsS http://127.0.0.1:6700/metrics >"$WORK/metrics-8.txt" || { echo "FAIL: /metrics"; status=1; }
 docker logs dsh-onebot >"$WORK/bridge-7.log" 2>&1 || true
 sudo cat "$DATA/bridge/shadow.jsonl" >"$WORK/shadow.jsonl" || true
+PERSONA_AFTER=$(persona_state)
+echo "persona state before/after the shadow runs: $PERSONA_BEFORE / $PERSONA_AFTER"
+if [ "$PERSONA_BEFORE" != "$PERSONA_AFTER" ]; then echo "FAIL: shadow mode changed the persona repository"; status=1; fi
+if ! grep -q "shadow mode: DSH_PATCHES not loaded" "$WORK/bridge-7.log"; then
+  echo "FAIL: the bridge did not report leaving DSH_PATCHES out in shadow mode"; status=1
+fi
 check3 --mode shadow --scenario "$ROOT/scenarios/group-basics.yaml" --report "$WORK/out8/report.json" \
-  --shadow-log "$WORK/shadow.jsonl" --metrics "$WORK/metrics-8.txt"
+  --report "$WORK/out9/report.json" --shadow-log "$WORK/shadow.jsonl" --metrics "$WORK/metrics-8.txt" \
+  --llm-log "$WORK/llm.jsonl"
+cp "$WORK/llm.jsonl" "$WORK/llm-shadow.jsonl"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   { echo '### /metrics after the failure run (dsh_onebot_chat_*, *_total)'; echo '```';
     grep -E '^dsh_onebot_(info|chat_|fallbacks|fail_retries|turns)' "$WORK/metrics-7.txt" || true; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
